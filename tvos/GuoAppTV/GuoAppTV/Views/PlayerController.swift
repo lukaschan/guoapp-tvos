@@ -84,7 +84,8 @@ final class PlayerController: NSObject, ObservableObject {
     private(set) var lastError = ""
     private var activePlan: PlaybackPlan?
     private var activeDanmakuEnabled = true
-    private var pendingPlay: (plan: PlaybackPlan, start: Double, danmakuEnabled: Bool, speed: Double)?
+    private var activeEnhancement = false
+    private var pendingPlay: (plan: PlaybackPlan, start: Double, danmakuEnabled: Bool, speed: Double, enhancement: Bool)?
     private let overlay = DanmakuOverlayView()
     private let danmaku = DanmakuEngine()
     private var overlayAttached = false
@@ -115,23 +116,23 @@ final class PlayerController: NSObject, ObservableObject {
         installBackgroundObservers()
         if layerChanged, let activePlan {
             // 视图重建导致 Metal 层换了：mpv 需重建并指向新层，从当前位置续播。
-            startPlayback(plan: activePlan, start: progress.position, danmakuEnabled: activeDanmakuEnabled)
+            startPlayback(plan: activePlan, start: progress.position, danmakuEnabled: activeDanmakuEnabled, enhancement: activeEnhancement)
             return
         }
         if let pending = pendingPlay {
             pendingPlay = nil
-            startPlayback(plan: pending.plan, start: pending.start, danmakuEnabled: pending.danmakuEnabled, speed: pending.speed)
+            startPlayback(plan: pending.plan, start: pending.start, danmakuEnabled: pending.danmakuEnabled, speed: pending.speed, enhancement: pending.enhancement)
         }
     }
 
-    func play(plan: PlaybackPlan, start: Double, danmakuEnabled: Bool, speed: Double = 1.0) {
+    func play(plan: PlaybackPlan, start: Double, danmakuEnabled: Bool, speed: Double = 1.0, enhancement: Bool = false) {
         guard !stopped else { return }
         guard metalLayer != nil else {
-            pendingPlay = (plan, start, danmakuEnabled, speed)
+            pendingPlay = (plan, start, danmakuEnabled, speed, enhancement)
             debugInfo = "正在加载…"
             return
         }
-        startPlayback(plan: plan, start: start, danmakuEnabled: danmakuEnabled, speed: speed)
+        startPlayback(plan: plan, start: start, danmakuEnabled: danmakuEnabled, speed: speed, enhancement: enhancement)
     }
 
     func stop() {
@@ -272,7 +273,7 @@ final class PlayerController: NSObject, ObservableObject {
     /// 文件时按当前选项创建，解密密钥因此随集生效；请求头无则清空，避免上一集的
     /// 头漏给下一集；暂停状态与重建句柄时一致（新集默认起播，hero 的
     /// startsPaused 则停在第一帧）。
-    private func applyPerFileOptions(_ handle: OpaquePointer, plan: PlaybackPlan, start: Double, speed: Double) {
+    private func applyPerFileOptions(_ handle: OpaquePointer, plan: PlaybackPlan, start: Double, speed: Double, enhancement: Bool) {
         _ = mpv_set_option_string(handle, "demuxer-lavf-o", lavfOptions(for: plan).joined(separator: ","))
         let fields = (!plan.local && !plan.headers.isEmpty)
             ? plan.headers.map { "\($0.key): \($0.value)" }.joined(separator: ",")
@@ -283,9 +284,24 @@ final class PlayerController: NSObject, ObservableObject {
         var speedValue = speed
         _ = mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &speedValue)
         setFlag("pause", startsPaused)
+        applyEnhancement(handle, enabled: enhancement, runtime: true)
     }
 
-    private func startPlayback(plan: PlaybackPlan, start: Double, danmakuEnabled: Bool, speed: Double = 1.0) {
+    /// 画质增强：FSRCNNX 神经超分着色器（与 guoapp2 同一文件）。特征图含负值，
+    /// fbo-format 须 rgba16f，否则 RGBA8 截断会发亮偏色（与 guoapp2 一致）。
+    private func applyEnhancement(_ handle: OpaquePointer, enabled: Bool, runtime: Bool) {
+        let path = enabled ? (Bundle.main.path(forResource: "FSRCNNX_x2_8-0-4-1", ofType: "glsl") ?? "") : ""
+        let fbo = enabled && !path.isEmpty ? "rgba16f" : "auto"
+        if runtime {
+            _ = mpv_set_property_string(handle, "glsl-shaders", path)
+            _ = mpv_set_property_string(handle, "fbo-format", fbo)
+        } else {
+            _ = mpv_set_option_string(handle, "glsl-shaders", path)
+            _ = mpv_set_option_string(handle, "fbo-format", fbo)
+        }
+    }
+
+    private func startPlayback(plan: PlaybackPlan, start: Double, danmakuEnabled: Bool, speed: Double = 1.0, enhancement: Bool = false) {
         danmaku.configure(plan: plan, enabled: danmakuEnabled)
         guard let url = URL(string: plan.url) else {
             debugInfo = "播放地址无效"
@@ -293,7 +309,7 @@ final class PlayerController: NSObject, ObservableObject {
             return
         }
         guard let layer = metalLayer else {
-            pendingPlay = (plan, start, danmakuEnabled, speed)
+            pendingPlay = (plan, start, danmakuEnabled, speed, enhancement)
             debugInfo = "正在加载…"
             return
         }
@@ -302,6 +318,7 @@ final class PlayerController: NSObject, ObservableObject {
         lastError = ""
         activePlan = plan
         activeDanmakuEnabled = danmakuEnabled
+        activeEnhancement = enhancement
         progress = PlaybackProgress(position: 0, duration: 0)
         videoSize = nil
         debugInfo = "正在加载…"
@@ -309,7 +326,7 @@ final class PlayerController: NSObject, ObservableObject {
         if let handle = mpv, handleLayer === layer {
             // 复用句柄换集：只更新逐集选项再 loadfile，跳过销毁与重新初始化
             // （mpv_initialize 连带 gpu-next / 硬解 / 音频初始化，是切集卡顿的大头）。
-            applyPerFileOptions(handle, plan: plan, start: start, speed: speed)
+            applyPerFileOptions(handle, plan: plan, start: start, speed: speed, enhancement: enhancement)
             command(["loadfile", url.absoluteString, "replace"])
             isPaused = getFlag("pause")
             updateIdleTimer()
@@ -332,6 +349,7 @@ final class PlayerController: NSObject, ObservableObject {
         _ = mpv_set_option_string(handle, "gpu-api", "vulkan")
         _ = mpv_set_option_string(handle, "gpu-context", "moltenvk")
         _ = mpv_set_option_string(handle, "hwdec", "videotoolbox")
+        applyEnhancement(handle, enabled: enhancement, runtime: false)
         _ = mpv_set_option_string(handle, "subs-match-os-language", "yes")
         _ = mpv_set_option_string(handle, "subs-fallback", "yes")
         _ = mpv_set_option_string(handle, "video-rotate", "no")

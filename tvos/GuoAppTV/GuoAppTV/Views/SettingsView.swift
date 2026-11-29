@@ -17,6 +17,7 @@ struct SettingsView: View {
     @AppStorage("preferredQuality") private var preferredQuality = 0
     @AppStorage("playbackSpeed") private var playbackSpeed = 1.0
     @AppStorage("heroAutoplay") private var heroAutoplay = true
+    @AppStorage("videoEnhancement") private var videoEnhancement = false
 
     /// 弹窗选择的类别。
     private enum ActivePicker: String, Identifiable {
@@ -181,9 +182,11 @@ struct SettingsView: View {
             TVSettingDivider()
             TVToggleRow(title: "弹幕", isOn: $danmakuEnabled)
             TVSettingDivider()
+            TVToggleRow(title: "画质增强", isOn: $videoEnhancement)
+            TVSettingDivider()
             TVToggleRow(title: "播放诊断", isOn: $diagnosticsEnabled)
             TVSettingDivider()
-            note("清晰度在下一次打开剧集时生效；倍速和弹幕也可在播放时从控件里实时调整。")
+            note("清晰度在下一次打开剧集时生效；倍速和弹幕也可在播放时从控件里实时调整。画质增强用神经超分补细节，低清源更清晰、更耗电，放大不足时自动不生效，下一集起生效。")
         }
     }
 

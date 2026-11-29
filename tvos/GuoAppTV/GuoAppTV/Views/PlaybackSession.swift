@@ -62,6 +62,7 @@ final class PlaybackSession: ObservableObject {
     private var danmakuEnabled: Bool { allowsDanmaku && Self.preference("danmakuEnabled", default: true) }
     private var preferredQuality: Int { Self.preference("preferredQuality", default: 0) }
     private var playbackSpeed: Double { Self.preference("playbackSpeed", default: 1.0) }
+    private var videoEnhancement: Bool { Self.preference("videoEnhancement", default: false) }
 
     private static func preference<Value>(_ key: String, default fallback: Value) -> Value {
         UserDefaults.standard.object(forKey: key) as? Value ?? fallback
@@ -148,7 +149,7 @@ final class PlaybackSession: ObservableObject {
             if let cached {
                 plan = cached
                 planGeneration = prefetchedGeneration
-                controller.play(plan: cached, start: startPosition, danmakuEnabled: danmakuEnabled, speed: playbackSpeed)
+                controller.play(plan: cached, start: startPosition, danmakuEnabled: danmakuEnabled, speed: playbackSpeed, enhancement: videoEnhancement)
                 return
             }
             // 预取失败过：直接走正常解析（不重试预取）。
@@ -161,7 +162,7 @@ final class PlaybackSession: ObservableObject {
             guard !Task.isCancelled else { return }
             plan = resolved
             planGeneration = generation
-            controller.play(plan: resolved, start: startPosition, danmakuEnabled: danmakuEnabled, speed: playbackSpeed)
+            controller.play(plan: resolved, start: startPosition, danmakuEnabled: danmakuEnabled, speed: playbackSpeed, enhancement: videoEnhancement)
         } catch {
             guard !Task.isCancelled else { return }
             DiagnosticLog.record("resolve failed: \(error.localizedDescription)")
@@ -217,7 +218,7 @@ final class PlaybackSession: ObservableObject {
             do {
                 let next = try await CoreClient.shared.fallback(plan: plan)
                 self.plan = next
-                controller.play(plan: next, start: 0, danmakuEnabled: danmakuEnabled, speed: playbackSpeed)
+                controller.play(plan: next, start: 0, danmakuEnabled: danmakuEnabled, speed: playbackSpeed, enhancement: videoEnhancement)
             } catch {
                 self.error = error.localizedDescription
             }
