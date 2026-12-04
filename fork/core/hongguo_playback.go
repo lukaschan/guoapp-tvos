@@ -46,6 +46,33 @@ func takeHongguoMainDeviceRotation() bool {
 	return true
 }
 
+const hongguoLaneSkipWindow = 5 * time.Minute
+
+type hongguoLaneHealth struct {
+	mu      sync.Mutex
+	emptyAt map[string]time.Time
+}
+
+var hongguoLaneHealthByDownloader sync.Map
+
+func (downloader *Downloader) laneHealth() *hongguoLaneHealth {
+	health, _ := hongguoLaneHealthByDownloader.LoadOrStore(downloader, &hongguoLaneHealth{emptyAt: map[string]time.Time{}})
+	return health.(*hongguoLaneHealth)
+}
+
+func (health *hongguoLaneHealth) markEmpty(lane string) {
+	health.mu.Lock()
+	defer health.mu.Unlock()
+	health.emptyAt[lane] = time.Now()
+}
+
+func (health *hongguoLaneHealth) recentlyEmpty(lane string) bool {
+	health.mu.Lock()
+	defer health.mu.Unlock()
+	at, ok := health.emptyAt[lane]
+	return ok && time.Since(at) < hongguoLaneSkipWindow
+}
+
 var hongguoPlayURLPattern = regexp.MustCompile(`^https?://\S+$`)
 var hongguoFallbackCodecTypes = []string{"1", "3"}
 
@@ -525,28 +552,78 @@ func hongguoAppMediaError(skipped []error) error {
 	}
 }
 
-// resolveHongguoPlaybackV5 mirrors the reference client's lane flow: the
+// resolveHongguoPlaybackV5 tries each playback lane in turn: the native V5
+// lane first, then the LV video_tab/single lane, then the GD and pure lanes.
+// A lane that recently answered with an empty (risk-control) response is
+// skipped for a few minutes so playback does not burn its timeouts first.
+func (downloader *Downloader) resolveHongguoPlaybackV5(ctx context.Context, videoID string) (providerMedia, error) {
+	if !hongguoNumericID.MatchString(videoID) {
+		return providerMedia{}, errors.New("红果视频 ID 无效")
+	}
+	type lane struct {
+		name string
+		run  func() (providerMedia, error)
+	}
+	lanes := []lane{
+		{"v5", func() (providerMedia, error) { return downloader.resolveHongguoPlaybackNative(ctx, videoID) }},
+		{"lv", func() (providerMedia, error) { return downloader.resolveHongguoPlaybackLV(ctx, videoID) }},
+		{"gd", func() (providerMedia, error) { return downloader.resolveHongguoPlaybackGD(ctx, videoID) }},
+		{"pure", func() (providerMedia, error) { return downloader.resolveHongguoPlaybackPure(ctx, videoID) }},
+	}
+	health := downloader.laneHealth()
+	var active []lane
+	for _, candidate := range lanes {
+		if !health.recentlyEmpty(candidate.name) {
+			active = append(active, candidate)
+		}
+	}
+	if len(active) == 0 {
+		active = lanes
+	}
+	var lastErr, blockedErr error
+	for _, candidate := range active {
+		media, err := candidate.run()
+		if err == nil {
+			return media, nil
+		}
+		if errors.Is(err, errHongguoEmptyBody) {
+			health.markEmpty(candidate.name)
+			if blockedErr == nil {
+				blockedErr = err
+			}
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return providerMedia{}, ctx.Err()
+		}
+	}
+	if blockedErr != nil {
+		return providerMedia{}, blockedErr
+	}
+	return providerMedia{}, lastErr
+}
+
+// resolveHongguoPlaybackNative mirrors the reference client's lane flow: the
 // platform hands out different codecs per device_platform and may answer one
 // identity with empty responses while serving another, so each device is
 // tried with the default platform and then the pc platform; empty responses
 // additionally rotate the helper device, and finally the primary device (at
 // most once per cooldown, to stay clear of registration rate limits).
-func (downloader *Downloader) resolveHongguoPlaybackV5(ctx context.Context, videoID string) (providerMedia, error) {
-	if !hongguoNumericID.MatchString(videoID) {
-		return providerMedia{}, errors.New("红果视频 ID 无效")
-	}
-	if media, err := downloader.resolveHongguoPlaybackGD(ctx, videoID); err == nil {
-		return media, nil
-	}
-	if media, err := downloader.resolveHongguoPlaybackPure(ctx, videoID); err == nil {
-		return media, nil
-	}
+func (downloader *Downloader) resolveHongguoPlaybackNative(ctx context.Context, videoID string) (providerMedia, error) {
+	health := downloader.laneHealth()
 	var skipped []error
 	run := func(helper bool) (providerMedia, bool, error) {
-		for _, platform := range []string{"", "pc"} {
+		platforms := []string{"", "pc"}
+		if health.recentlyEmpty("v5:default") {
+			platforms = []string{"pc", ""}
+		}
+		for _, platform := range platforms {
 			media, err := downloader.fetchHongguoPlaybackMedia(ctx, videoID, helper, platform)
 			if err == nil {
 				return media, true, nil
+			}
+			if platform == "" && errors.Is(err, errHongguoEmptyBody) {
+				health.markEmpty("v5:default")
 			}
 			if !errors.Is(err, errHongguoNoCompatibleMedia) && !errors.Is(err, errHongguoEmptyBody) {
 				return providerMedia{}, false, err
