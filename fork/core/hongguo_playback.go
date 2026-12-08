@@ -606,24 +606,30 @@ func (downloader *Downloader) resolveHongguoPlaybackV5(ctx context.Context, vide
 // resolveHongguoPlaybackNative mirrors the reference client's lane flow: the
 // platform hands out different codecs per device_platform and may answer one
 // identity with empty responses while serving another, so each device is
-// tried with the default platform and then the pc platform; empty responses
-// additionally rotate the helper device, and finally the primary device (at
-// most once per cooldown, to stay clear of registration rate limits).
+// tried with the pc platform first (the default platform has been
+// empty-rejected since 2026-12-02) and then the default platform; a platform
+// that recently answered empty is demoted, empty responses additionally
+// rotate the helper device, and finally the primary device (at most once per
+// cooldown, to stay clear of registration rate limits).
 func (downloader *Downloader) resolveHongguoPlaybackNative(ctx context.Context, videoID string) (providerMedia, error) {
 	health := downloader.laneHealth()
 	var skipped []error
 	run := func(helper bool) (providerMedia, bool, error) {
-		platforms := []string{"", "pc"}
-		if health.recentlyEmpty("v5:default") {
-			platforms = []string{"pc", ""}
+		platforms := []string{"pc", ""}
+		if health.recentlyEmpty("v5:pc") {
+			platforms = []string{"", "pc"}
 		}
 		for _, platform := range platforms {
 			media, err := downloader.fetchHongguoPlaybackMedia(ctx, videoID, helper, platform)
 			if err == nil {
 				return media, true, nil
 			}
-			if platform == "" && errors.Is(err, errHongguoEmptyBody) {
-				health.markEmpty("v5:default")
+			if errors.Is(err, errHongguoEmptyBody) {
+				key := "v5:default"
+				if platform != "" {
+					key = "v5:" + platform
+				}
+				health.markEmpty(key)
 			}
 			if !errors.Is(err, errHongguoNoCompatibleMedia) && !errors.Is(err, errHongguoEmptyBody) {
 				return providerMedia{}, false, err

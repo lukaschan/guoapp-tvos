@@ -144,28 +144,28 @@ func TestHongguoPlaybackAllEmptyReportsBlocked(t *testing.T) {
 	}
 }
 
-func TestHongguoPlaybackIncompatibleRetriesOnPCLane(t *testing.T) {
+func TestHongguoPlaybackIncompatibleRetriesOnDefaultLane(t *testing.T) {
 	vvcModel := `{"video_duration":58.167,"video_list":[{"main_url":"https://media.example.invalid/vvc.mp4","video_meta":{"codec_type":"bytevc2","definition":"720p"},"gear_des_key":"1:encrypt|2:bytevc2|4:720p"}]}`
-	pcModel := `{"video_duration":58.167,"video_list":[{"main_url":"https://media.example.invalid/pc720.mp4","definition":"720p","codec_type":"bytevc1","vwidth":720,"vheight":1280}]}`
+	defaultModel := `{"video_duration":58.167,"video_list":[{"main_url":"https://media.example.invalid/default720.mp4","definition":"720p","codec_type":"bytevc1","vwidth":720,"vheight":1280}]}`
 	fixture := &hongguoLaneFixture{}
 	d := fixture.downloader(t, func(request *http.Request) (int, string) {
-		if request.URL.Query().Get("device_platform") != "pc" {
+		if request.URL.Query().Get("device_platform") == "pc" {
 			return http.StatusOK, hongguoTabBody("800001", vvcModel)
 		}
-		return http.StatusOK, hongguoTabBody("800001", pcModel)
+		return http.StatusOK, hongguoTabBody("800001", defaultModel)
 	})
 	media, err := d.resolveHongguoAppMedia(context.Background(), "800001")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if media.URL != "https://media.example.invalid/pc720.mp4" || media.Quality != 720 {
+	if media.URL != "https://media.example.invalid/default720.mp4" || media.Quality != 720 {
 		t.Fatalf("unexpected media: %+v", media)
 	}
-	if len(fixture.tabs) < 2 || fixture.tabs[0].platform != "android" {
+	if len(fixture.tabs) < 2 || fixture.tabs[0].platform != "pc" {
 		t.Fatalf("unexpected lane order: %+v", fixture.tabs)
 	}
 	last := fixture.tabs[len(fixture.tabs)-1]
-	if last.platform != "pc" || last.deviceID != fixture.tabs[0].deviceID {
-		t.Fatalf("pc lane did not reuse the device: %+v", fixture.tabs)
+	if last.platform != "android" || last.deviceID != fixture.tabs[0].deviceID {
+		t.Fatalf("default lane did not reuse the device: %+v", fixture.tabs)
 	}
 }
