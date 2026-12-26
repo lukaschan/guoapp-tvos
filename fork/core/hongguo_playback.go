@@ -13,6 +13,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -46,24 +48,67 @@ func takeHongguoMainDeviceRotation() bool {
 	return true
 }
 
-const hongguoLaneSkipWindow = 5 * time.Minute
+const hongguoLaneSkipWindow = 30 * time.Minute
 
 type hongguoLaneHealth struct {
 	mu      sync.Mutex
 	emptyAt map[string]time.Time
+	path    string
+	loaded  bool
 }
 
 var hongguoLaneHealthByDownloader sync.Map
 
 func (downloader *Downloader) laneHealth() *hongguoLaneHealth {
 	health, _ := hongguoLaneHealthByDownloader.LoadOrStore(downloader, &hongguoLaneHealth{emptyAt: map[string]time.Time{}})
-	return health.(*hongguoLaneHealth)
+	result := health.(*hongguoLaneHealth)
+	result.mu.Lock()
+	if !result.loaded {
+		result.loaded = true
+		if downloader.cfg.dataDir != "" {
+			result.path = filepath.Join(downloader.cfg.dataDir, "hongguo-lane-health.json")
+			if content, err := os.ReadFile(result.path); err == nil {
+				stored := map[string]time.Time{}
+				if json.Unmarshal(content, &stored) == nil {
+					for lane, at := range stored {
+						if time.Since(at) < hongguoLaneSkipWindow {
+							result.emptyAt[lane] = at
+						}
+					}
+				}
+			}
+		}
+	}
+	result.mu.Unlock()
+	return result
+}
+
+func (health *hongguoLaneHealth) saveLocked() {
+	if health.path == "" {
+		return
+	}
+	content, err := json.Marshal(health.emptyAt)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(health.path), 0o755)
+	_ = os.WriteFile(health.path, content, 0o600)
 }
 
 func (health *hongguoLaneHealth) markEmpty(lane string) {
 	health.mu.Lock()
 	defer health.mu.Unlock()
 	health.emptyAt[lane] = time.Now()
+	health.saveLocked()
+}
+
+func (health *hongguoLaneHealth) markOK(lane string) {
+	health.mu.Lock()
+	defer health.mu.Unlock()
+	if _, ok := health.emptyAt[lane]; ok {
+		delete(health.emptyAt, lane)
+		health.saveLocked()
+	}
 }
 
 func (health *hongguoLaneHealth) recentlyEmpty(lane string) bool {
@@ -552,47 +597,93 @@ func hongguoAppMediaError(skipped []error) error {
 	}
 }
 
-// resolveHongguoPlaybackV5 tries each playback lane in turn: the native V5
-// lane first, then the LV video_tab/single lane, then the GD and pure lanes.
-// A lane that recently answered with an empty (risk-control) response is
-// skipped for a few minutes so playback does not burn its timeouts first.
+// resolveHongguoPlaybackV5 races the two lanes that currently serve media
+// (native V5 and LV) in parallel and takes whichever answers first, so a
+// lane the platform has started empty-rejecting no longer burns its serial
+// timeouts and device rotations before the working lane even starts. The GD
+// and pure lanes stay as serial fallbacks. A lane that recently answered
+// with an empty (risk-control) response is skipped for a while; the record
+// persists across restarts so the first play of a session is fast too.
 func (downloader *Downloader) resolveHongguoPlaybackV5(ctx context.Context, videoID string) (providerMedia, error) {
 	if !hongguoNumericID.MatchString(videoID) {
 		return providerMedia{}, errors.New("红果视频 ID 无效")
 	}
 	type lane struct {
 		name string
-		run  func() (providerMedia, error)
+		run  func(context.Context) (providerMedia, error)
 	}
-	lanes := []lane{
-		{"v5", func() (providerMedia, error) { return downloader.resolveHongguoPlaybackNative(ctx, videoID) }},
-		{"lv", func() (providerMedia, error) { return downloader.resolveHongguoPlaybackLV(ctx, videoID) }},
-		{"gd", func() (providerMedia, error) { return downloader.resolveHongguoPlaybackGD(ctx, videoID) }},
-		{"pure", func() (providerMedia, error) { return downloader.resolveHongguoPlaybackPure(ctx, videoID) }},
+	primary := []lane{
+		{"lv", func(ctx context.Context) (providerMedia, error) { return downloader.resolveHongguoPlaybackLV(ctx, videoID) }},
+		{"v5", func(ctx context.Context) (providerMedia, error) { return downloader.resolveHongguoPlaybackNative(ctx, videoID) }},
+	}
+	fallback := []lane{
+		{"gd", func(ctx context.Context) (providerMedia, error) { return downloader.resolveHongguoPlaybackGD(ctx, videoID) }},
+		{"pure", func(ctx context.Context) (providerMedia, error) { return downloader.resolveHongguoPlaybackPure(ctx, videoID) }},
 	}
 	health := downloader.laneHealth()
-	var active []lane
-	for _, candidate := range lanes {
-		if !health.recentlyEmpty(candidate.name) {
-			active = append(active, candidate)
+	active := func(lanes []lane) []lane {
+		var result []lane
+		for _, candidate := range lanes {
+			if !health.recentlyEmpty(candidate.name) {
+				result = append(result, candidate)
+			}
 		}
-	}
-	if len(active) == 0 {
-		active = lanes
+		return result
 	}
 	var lastErr, blockedErr error
-	for _, candidate := range active {
-		media, err := candidate.run()
-		if err == nil {
-			return media, nil
-		}
+	record := func(name string, err error) {
 		if errors.Is(err, errHongguoEmptyBody) {
-			health.markEmpty(candidate.name)
+			health.markEmpty(name)
 			if blockedErr == nil {
 				blockedErr = err
 			}
 		}
 		lastErr = err
+	}
+	race := active(primary)
+	if len(race) == 0 {
+		race = primary
+	}
+	type outcome struct {
+		name  string
+		media providerMedia
+		err   error
+	}
+	raceCtx, cancel := context.WithCancel(ctx)
+	results := make(chan outcome, len(race))
+	for _, candidate := range race {
+		go func(candidate lane) {
+			laneCtx := context.WithValue(raceCtx, requestLaneKey{}, "hongguo-"+candidate.name)
+			media, err := candidate.run(laneCtx)
+			results <- outcome{candidate.name, media, err}
+		}(candidate)
+	}
+	for range race {
+		result := <-results
+		if result.err == nil {
+			cancel()
+			health.markOK(result.name)
+			return result.media, nil
+		}
+		if ctx.Err() != nil {
+			cancel()
+			return providerMedia{}, ctx.Err()
+		}
+		record(result.name, result.err)
+	}
+	cancel()
+	rest := active(fallback)
+	if len(rest) == 0 {
+		rest = fallback
+	}
+	for _, candidate := range rest {
+		laneCtx := context.WithValue(ctx, requestLaneKey{}, "hongguo-"+candidate.name)
+		media, err := candidate.run(laneCtx)
+		if err == nil {
+			health.markOK(candidate.name)
+			return media, nil
+		}
+		record(candidate.name, err)
 		if ctx.Err() != nil {
 			return providerMedia{}, ctx.Err()
 		}

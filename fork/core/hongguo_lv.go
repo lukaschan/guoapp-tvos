@@ -18,6 +18,8 @@ import (
 	"io"
 	"math/bits"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -522,8 +524,25 @@ func (downloader *Downloader) hongguoLVRegisterAt(ctx context.Context, base stri
 	return identity, nil
 }
 
+func (downloader *Downloader) hongguoLVIdentityPath() string {
+	if downloader.cfg.dataDir == "" {
+		return ""
+	}
+	return filepath.Join(downloader.cfg.dataDir, "hongguo-lv-identity.json")
+}
+
 func (downloader *Downloader) hongguoLVIdentity(ctx context.Context, force bool) (*hongguoLVIdentity, error) {
 	hgLVState.Lock()
+	if !force && hgLVState.identity == nil {
+		if path := downloader.hongguoLVIdentityPath(); path != "" {
+			if content, err := os.ReadFile(path); err == nil {
+				stored := &hongguoLVIdentity{}
+				if json.Unmarshal(content, stored) == nil && stored.DeviceID != "" && stored.IID != "" {
+					hgLVState.identity = stored
+				}
+			}
+		}
+	}
 	if !force && hgLVState.identity != nil && time.Since(hgLVState.identity.At) < hongguoLVIdentityTTL {
 		identity := hgLVState.identity
 		hgLVState.Unlock()
@@ -544,6 +563,12 @@ func (downloader *Downloader) hongguoLVIdentity(ctx context.Context, force bool)
 			hgLVState.lastErr = nil
 			hgLVState.failUntil = time.Time{}
 			hgLVState.Unlock()
+			if path := downloader.hongguoLVIdentityPath(); path != "" {
+				if content, marshalErr := json.Marshal(identity); marshalErr == nil {
+					_ = os.MkdirAll(filepath.Dir(path), 0o755)
+					_ = os.WriteFile(path, content, 0o600)
+				}
+			}
 			return identity, nil
 		}
 		lastErr = err
