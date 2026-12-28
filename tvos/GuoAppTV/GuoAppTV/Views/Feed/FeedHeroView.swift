@@ -18,7 +18,9 @@ struct FeedHeroView: View {
     @StateObject private var hero = HeroPlayback()
 
     @State private var selection = PreviewSelection(committedID: "")
-    @State private var path: [Drama] = []
+    /// NavigationPath 而非 [Drama]：详情页出品方 ProducerRoute 是异构值，
+    /// 同构路径下点了静默无反应（见 MyListView 同注）。
+    @State private var path = NavigationPath()
     @State private var fullScreen: PlaybackPresentation?
     @State private var isVisible = false
     @State private var rowFocused = false

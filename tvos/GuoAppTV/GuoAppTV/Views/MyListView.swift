@@ -8,7 +8,10 @@ struct MyListView: View {
     @EnvironmentObject private var store: Store
     @EnvironmentObject private var sync: HongguoSync
     @StateObject private var launcher = PlaybackLauncher()
-    @State private var path: [Drama] = []
+    /// 必须用 NavigationPath：本栈除 Drama 外还要推 ProducerRoute（详情页出品方）
+    /// 与 HongguoLoginRoute（登录红果）两种异构值，同构 [Drama] 路径会让异构
+    /// 值链接点了静默无反应（2.68 登录按钮无反应即此因）。
+    @State private var path = NavigationPath()
     @State private var openedFollowHook = false
     /// 待上线预约点按提示 / 取消云端收藏确认（同一时间只弹一个）。
     @State private var notice: Notice?

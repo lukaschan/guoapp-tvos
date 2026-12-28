@@ -9,7 +9,9 @@ struct SearchView: View {
     @EnvironmentObject private var store: Store
     @StateObject private var model = SearchModel()
     @StateObject private var launcher = PlaybackLauncher()
-    @State private var path: [Drama] = []
+    /// NavigationPath 而非 [Drama]：详情页出品方 ProducerRoute 是异构值，
+    /// 同构路径下点了静默无反应（见 MyListView 同注）。
+    @State private var path = NavigationPath()
 
     var body: some View {
         NavigationStack(path: $path) {
