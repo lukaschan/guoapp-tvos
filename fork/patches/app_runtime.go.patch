@@ -1,8 +1,8 @@
 diff --git a/native/core/app_runtime.go b/native/core/app_runtime.go
-index e3ae003..f7ce1ca 100644
+index d8f63d8..728bd75 100644
 --- a/native/core/app_runtime.go
 +++ b/native/core/app_runtime.go
-@@ -99,6 +99,7 @@ type nativeDrama struct {
+@@ -106,6 +106,7 @@ type nativeDrama struct {
  	Tags           []string `json:"tags,omitempty"`
  	ReleaseStatus  string   `json:"releaseStatus,omitempty"`
  	Badge          string   `json:"badge,omitempty"`
@@ -10,7 +10,15 @@ index e3ae003..f7ce1ca 100644
  }
  
  type nativeInput struct {
-@@ -238,7 +239,7 @@ func nativeNormalize(drama Drama) nativeDrama {
+@@ -136,6 +137,7 @@ type nativeInput struct {
+ 	Version         string                  `json:"version"`
+ 	Since           string                  `json:"since"`
+ 	Account         soraniAccountInput      `json:"account"`
++	HongguoAccount  hgAccountInput          `json:"hongguoAccount"`
+ }
+ 
+ type nativeCatalogResult struct {
+@@ -246,7 +248,7 @@ func nativeNormalize(drama Drama) nativeDrama {
  		Description: firstNonEmpty(drama.Desc, drama.Intro), Cover: cover, Episodes: episodes,
  		Category: nativeDramaCategory(drama), VIP: drama.VIP,
  		Heat: drama.Heat, Views: drama.Views, OnlineDate: providerReleaseDate(drama.OnlineDate), Score: nativeDramaScore(drama.Score),
@@ -19,7 +27,16 @@ index e3ae003..f7ce1ca 100644
  }
  
  func nativeDramaScore(score string) string {
-@@ -411,6 +412,10 @@ func nativeDispatch(input nativeInput) (any, error) {
+@@ -409,6 +411,8 @@ func nativeDispatch(input nativeInput) (any, error) {
+ 		return engine.hongguoDevices(ctx, input.Command == "register")
+ 	case "soraniAccount":
+ 		return engine.downloader.soraniAccount(ctx, input.Command, input.Account)
++	case "hongguoAccount":
++		return engine.downloader.hongguoAccount(ctx, input.Command, input.HongguoAccount)
+ 	case "rankingBoards":
+ 		boards := []rankingBoard{}
+ 		for _, board := range rankingBoards {
+@@ -419,6 +423,10 @@ func nativeDispatch(input nativeInput) (any, error) {
  		return map[string]any{"items": boards}, nil
  	case "rankings":
  		return engine.nativeRanking(ctx, input)

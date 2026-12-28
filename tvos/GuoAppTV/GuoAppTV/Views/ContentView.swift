@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var store: Store
+    @EnvironmentObject private var hongguoSync: HongguoSync
 
     var body: some View {
         ZStack {
@@ -13,13 +14,24 @@ struct ContentView: View {
                 // 用 UITabBarController 保持所有标签页存活：切标签不销毁视图，
                 // @State（滚动位置、已加载页数、选中分类/榜单）都保留，切回来秒开。
                 // SwiftUI 的 TabView 切走时会销毁视图，故改用本容器。
-                KeepAliveTabView(appState: appState, store: store)
+                KeepAliveTabView(appState: appState, store: store, hongguoSync: hongguoSync)
                     .ignoresSafeArea()
             }
         }
         .task {
             DiagnosticLog.record("launch")
             await appState.bootstrap()
+            // 核心起来后再查红果登录态：已登录就同步一轮（历史合并/收藏/预约/存量推送）。
+            if appState.initialized {
+                HongguoSync.current = hongguoSync
+                await hongguoSync.refreshStatus()
+            }
+        }
+        // 启动失败后点「重试」成功时，上面 .task 不会重跑，这里补挂同步。
+        .onChange(of: appState.initialized) { initialized in
+            guard initialized, HongguoSync.current == nil else { return }
+            HongguoSync.current = hongguoSync
+            Task { await hongguoSync.refreshStatus() }
         }
         // 「App 挂起后任何一集都播不了」：回到前台时恢复核心的本机播放服务，并记进诊断日志。
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
@@ -96,6 +108,7 @@ struct ContentView: View {
 struct KeepAliveTabView: UIViewControllerRepresentable {
     var appState: AppState
     var store: Store
+    var hongguoSync: HongguoSync
 
     func makeUIViewController(context: Context) -> UITabBarController {
         let tabBarController = KeepAliveTabBarController()
@@ -121,7 +134,9 @@ struct KeepAliveTabView: UIViewControllerRepresentable {
 
     private func hosting<V: View>(_ content: V, title: String, image: String, tag: Int) -> UIViewController {
         // 每个标签页显式注入 AppState 与 Store：嵌套的 UIHostingController 在 tvOS 16 上不保证继承 SwiftUI 环境。
-        let controller = UIHostingController(rootView: content.environmentObject(appState).environmentObject(store))
+        let controller = UIHostingController(
+            rootView: content.environmentObject(appState).environmentObject(store).environmentObject(hongguoSync)
+        )
         controller.view.backgroundColor = UIColor(TVTheme.background)
         controller.tabBarItem = UITabBarItem(title: title, image: UIImage(systemName: image), tag: tag)
         return controller

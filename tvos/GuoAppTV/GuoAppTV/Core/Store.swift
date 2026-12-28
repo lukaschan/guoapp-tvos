@@ -53,12 +53,22 @@ struct FollowedDrama: Codable, Equatable {
 private struct PersistedState: Codable {
     var follows: [FollowedDrama] = []
     var progress: [WatchProgress] = []
+    /// 红果观看记录墓碑：drama.id → 本地删除时间（毫秒）。可选字段，
+    /// 旧版本存下的数据没有这一项，照样能读出来（合成 Codable 对可选字段不要求存在）。
+    var hongguoHiddenHistory: [String: Int64]?
 }
 
 @MainActor
 final class Store: ObservableObject {
     @Published private(set) var follows: [FollowedDrama] = []
     @Published private(set) var progress: [WatchProgress] = []
+    /// 本地删过的红果观看记录：云端合并时不复活（云端更新时间比墓碑新时才复活）。
+    @Published private(set) var hongguoHiddenHistory: [String: Int64] = [:]
+
+    /// 追剧开关变更后回调（红果云端收藏写回挂在这里，HongguoSync 设置）；
+    /// added 为变更后的追剧状态。所有追剧入口都走 toggleFollow，
+    /// 所以这一处回调就覆盖全部入口。
+    var onFollowChanged: (@MainActor (Drama, Bool) -> Void)?
 
     private let file: URL
 
@@ -77,10 +87,13 @@ final class Store: ObservableObject {
         guard let state = try? JSONDecoder().decode(PersistedState.self, from: data) else { return }
         follows = state.follows
         progress = state.progress
+        hongguoHiddenHistory = state.hongguoHiddenHistory ?? [:]
     }
 
     private func persist() {
-        let state = PersistedState(follows: follows, progress: progress)
+        let state = PersistedState(
+            follows: follows, progress: progress, hongguoHiddenHistory: hongguoHiddenHistory
+        )
         guard let data = try? JSONEncoder().encode(state) else { return }
         try? data.write(to: file, options: .atomic)
     }
@@ -129,13 +142,17 @@ final class Store: ObservableObject {
     /// knownEpisodes：在详情页追剧时传详情里的分集数（与 followCheck 返回的是同一种计数），
     /// 作为追剧更新的基准；其它地方追剧不传，由第一次检查设基准。
     func toggleFollow(_ drama: Drama, knownEpisodes: Int? = nil) {
+        let added: Bool
         if let index = follows.firstIndex(where: { $0.drama.id == drama.id }) {
             follows.remove(at: index)
+            added = false
         } else {
             let known = knownEpisodes.flatMap { $0 > 0 ? $0 : nil }
             follows.insert(FollowedDrama(drama: drama, followedAt: Date(), knownEpisodes: known), at: 0)
+            added = true
         }
         persist()
+        onFollowChanged?(drama, added)
     }
 
     /// 某部剧的最新观看进度（任意分集）。
@@ -167,6 +184,8 @@ final class Store: ObservableObject {
         } else {
             progress.append(entry)
         }
+        // 本地又播了这部剧：墓碑失效，云端记录可以正常合并回来。
+        hongguoHiddenHistory.removeValue(forKey: entry.drama.id)
         // 只保留最近 500 条进度，避免文件无限增长。
         if progress.count > 500 {
             progress = Array(progress.sorted { $0.updatedAt > $1.updatedAt }.prefix(500))
@@ -175,14 +194,89 @@ final class Store: ObservableObject {
     }
 
     /// 清除全部观看记录：「继续观看」清空，追剧列表不受影响。
+    /// 红果剧写墓碑，免得下次同步又被云端历史合并回来。
     func clearHistory() {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        for entry in progress where HongguoSyncLogic.seriesID(dramaID: entry.drama.id, source: entry.drama.source) != nil {
+            hongguoHiddenHistory[entry.drama.id] = now
+        }
         progress.removeAll()
         persist()
     }
 
     /// 删除某部剧的全部观看记录（最近观看里该剧的整条记录）。
     func deleteHistory(for drama: Drama) {
+        if HongguoSyncLogic.seriesID(dramaID: drama.id, source: drama.source) != nil {
+            hongguoHiddenHistory[drama.id] = Int64(Date().timeIntervalSince1970 * 1000)
+        }
         progress.removeAll { $0.drama.id == drama.id }
         persist()
+    }
+
+    // MARK: - 红果云端历史合并
+
+    /// 本地观看记录的纯值快照（同步合并/补报判断用）。
+    var localHistorySnapshot: [HongguoLocalHistory] {
+        progress.map {
+            HongguoLocalHistory(
+                dramaID: $0.drama.id, source: $0.drama.source, episode: $0.episode,
+                position: $0.position,
+                updatedAtMs: Int64($0.updatedAt.timeIntervalSince1970 * 1000)
+            )
+        }
+    }
+
+    /// 把云端观看历史并入继续观看：新者胜，本地删过的（墓碑）不复活，
+    /// 云端比墓碑新时复活并清墓碑。本地已有这部剧时保留本地的剧信息
+    /// （封面/集数更全），只更新集号、位置与时间。返回并入条数。
+    @discardableResult
+    func mergeCloudHistory(_ allItems: [HongguoCloudHistoryItem]) -> Int {
+        // 与 guoapp2 一致：云端历史最多并入最近 300 条。
+        let items = Array(allItems.sorted { $0.updatedAtMs > $1.updatedAtMs }.prefix(300))
+        let toMerge = HongguoSyncLogic.historyToMerge(
+            cloud: items, local: localHistorySnapshot, hidden: hongguoHiddenHistory
+        )
+        let surviving = HongguoSyncLogic.survivingTombstones(cloud: items, hidden: hongguoHiddenHistory)
+        guard !toMerge.isEmpty || surviving != hongguoHiddenHistory else { return 0 }
+        hongguoHiddenHistory = surviving
+        for item in toMerge {
+            let existing = latestProgress(for: item.dramaID)
+            var drama = existing?.drama ?? Drama(cloudSeriesId: item.seriesId, title: item.title, cover: item.cover, episodes: item.episodes)
+            if drama.episodes <= 0 { drama.episodes = item.episodes }
+            if drama.cover.isEmpty { drama.cover = item.cover }
+            let entry = WatchProgress(
+                drama: drama,
+                episode: item.episode,
+                episodeTitle: "第\(item.episode)集",
+                position: item.trustedPosition,
+                duration: item.trustedDuration,
+                updatedAt: Date(timeIntervalSince1970: Double(item.updatedAtMs) / 1000)
+            )
+            if let index = progress.firstIndex(where: { $0.episodeKey == entry.episodeKey }) {
+                progress[index] = entry
+            } else {
+                progress.append(entry)
+            }
+        }
+        if progress.count > 500 {
+            progress = Array(progress.sorted { $0.updatedAt > $1.updatedAt }.prefix(500))
+        }
+        persist()
+        return toMerge.count
+    }
+}
+
+extension Drama {
+    /// 红果云端条目（收藏/预约/历史）转本地 Drama：id 与本地红果剧同形，
+    /// 点开详情、追剧、续播都走现有路径。
+    init(cloudSeriesId seriesId: String, title: String, cover: String, episodes: Int) {
+        self.init(dict: [
+            "id": "hongguo:\(seriesId)",
+            "source": "hongguo",
+            "sourceId": seriesId,
+            "title": title,
+            "cover": cover,
+            "episodes": episodes,
+        ])
     }
 }

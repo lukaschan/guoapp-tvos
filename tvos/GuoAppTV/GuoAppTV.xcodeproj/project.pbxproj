@@ -81,6 +81,9 @@
 		A1000000000000000000004D /* DuanjuCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000000000000000000031 /* DuanjuCore.xcframework */; };
 		A10000000000000000000050 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002F /* Assets.xcassets */; };
 		A100000000000000000000E4 /* FSRCNNX_x2_8-0-4-1.glsl in Resources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000E3 /* FSRCNNX_x2_8-0-4-1.glsl */; };
+		A100000000000000000000F1 /* HongguoSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000F2 /* HongguoSync.swift */; };
+		A100000000000000000000F3 /* HongguoLoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000F4 /* HongguoLoginView.swift */; };
+		A100000000000000000000F5 /* HongguoSyncLogic.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000F6 /* HongguoSyncLogic.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -162,6 +165,9 @@
 		A100000000000000000000E3 /* FSRCNNX_x2_8-0-4-1.glsl */ = {isa = PBXFileReference; lastKnownFileType = text; path = FSRCNNX_x2_8-0-4-1.glsl; sourceTree = "<group>"; };
 		A10000000000000000000030 /* DuanjuCore.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = DuanjuCore.h; sourceTree = "<group>"; };
 		A10000000000000000000031 /* DuanjuCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = "../DuanjuCore/DuanjuCore.xcframework"; sourceTree = SOURCE_ROOT; };
+		A100000000000000000000F2 /* HongguoSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HongguoSync.swift; sourceTree = "<group>"; };
+		A100000000000000000000F4 /* HongguoLoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HongguoLoginView.swift; sourceTree = "<group>"; };
+		A100000000000000000000F6 /* HongguoSyncLogic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Logic/HongguoSyncLogic.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -207,6 +213,7 @@
 				A10000000000000000000022 /* Client.swift */,
 				A10000000000000000000023 /* Models.swift */,
 				A10000000000000000000024 /* Store.swift */,
+				A100000000000000000000F2 /* HongguoSync.swift */,
 				A1000000000000000000005A /* EpisodeRanges.swift */,
 				A1000000000000000000005C /* WatchStatus.swift */,
 				A1000000000000000000005E /* ResumeTarget.swift */,
@@ -229,6 +236,7 @@
 				A100000000000000000000A6 /* FeedPaging.swift */,
 				A100000000000000000000A8 /* AsyncLimiter.swift */,
 				A100000000000000000000AA /* CoreRoute.swift */,
+				A100000000000000000000F6 /* HongguoSyncLogic.swift */,
 				A100000000000000000000AC /* FeedSplice.swift */,
 				A100000000000000000000AE /* RankingSnapshot.swift */,
 				A100000000000000000000B0 /* RankingSnapshotStore.swift */,
@@ -265,6 +273,7 @@
 				A10000000000000000000062 /* EpisodeNumberGrid.swift */,
 				A10000000000000000000064 /* ContinueWatchingCard.swift */,
 				A10000000000000000000066 /* MyListView.swift */,
+				A100000000000000000000F4 /* HongguoLoginView.swift */,
 				A1000000000000000000006C /* SeriesShelf.swift */,
 				A10000000000000000000072 /* PlaybackSession.swift */,
 				A10000000000000000000074 /* PlayerHostView.swift */,
@@ -437,6 +446,9 @@
 				A100000000000000000000C1 /* GatewayEndpoint.swift in Sources */,
 				A100000000000000000000C3 /* DiagnosticLog.swift in Sources */,
 				A100000000000000000000C5 /* GatewayRevival.swift in Sources */,
+				A100000000000000000000F1 /* HongguoSync.swift in Sources */,
+				A100000000000000000000F3 /* HongguoLoginView.swift in Sources */,
+				A100000000000000000000F5 /* HongguoSyncLogic.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

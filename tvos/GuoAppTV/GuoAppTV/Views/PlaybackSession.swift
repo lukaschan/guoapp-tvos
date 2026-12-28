@@ -83,7 +83,7 @@ final class PlaybackSession: ObservableObject {
     /// 释放掉，避免用到过期地址。
     func playEpisode(at index: Int) {
         guard index != currentIndex, episodes.indices.contains(index) else { return }
-        saveProgress()
+        saveProgress(flush: true)
         controller.unload()
         if !PlaybackRules.keepsPrefetch(prefetchedIndex: prefetchedIndex, target: index) {
             if let stale = prefetchedPlan {
@@ -102,7 +102,7 @@ final class PlaybackSession: ObservableObject {
 
     /// 离开播放：存好进度、销毁句柄、取消加载与预取，释放核心里的播放会话。
     func stop() {
-        saveProgress()
+        saveProgress(flush: true)
         controller.stop()
         prefetchTask?.cancel()
         prefetchTask = nil
@@ -269,7 +269,8 @@ final class PlaybackSession: ObservableObject {
         }
     }
 
-    func saveProgress(position: Double? = nil, duration: Double? = nil) {
+    /// flush：换集/退出时补报最终位置给红果（不受 30 秒节流限制）。
+    func saveProgress(position: Double? = nil, duration: Double? = nil, flush: Bool = false) {
         guard currentIndex < episodes.count else { return }
         let position = position ?? controller.progress.position
         let duration = duration ?? controller.progress.duration
@@ -283,6 +284,10 @@ final class PlaybackSession: ObservableObject {
             duration: duration,
             updatedAt: Date()
         ))
+        // 红果进度写回（未登录/非红果源时 HongguoSync 内部直接跳过）。
+        HongguoSync.current?.reportProgress(
+            drama: drama, episode: episode, positionSeconds: position, flush: flush
+        )
     }
 
     // MARK: - 下一集媒体预热

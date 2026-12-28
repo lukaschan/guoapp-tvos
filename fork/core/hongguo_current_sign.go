@@ -235,6 +235,116 @@ func hgCurFactor(input []byte, seconds uint32, selector int) ([]byte, error) {
 	return out, nil
 }
 
+// 分支 2 的 factor（field 13）与分支 0 是完全不同的算法（md5 变体），
+// 照 GuoDuo（GPL-3.0）core/upstream/app-source.js 的 branch2F13/md5SumV3/sumMd5 移植。
+var hgCurBranch2SV = [64]uint32{
+	0xa7aefe20, 0x7149f1d6, 0x47e4ca07, 0xe9b58f67, 0x93b924de, 0xc614d0f5, 0x38afe0ef, 0xb2bbad73,
+	0xe24444c3, 0x9d3aec9b, 0xdf7b37e4, 0xd8b16d40, 0xf8ac31b8, 0x76b9a90b, 0x31d833ee, 0x953fce64,
+	0x353595a4, 0x4609c13b, 0x36925008, 0x8c6d0925, 0x5df5c177, 0x1cfbf52b, 0x8a4fa7f0, 0x114ca35e,
+	0x8193f984, 0x7a7a8733, 0x316ab4d5, 0x3c20cfc9, 0xa6d84453, 0x3a18500c, 0x798ec47a, 0x97a76b28,
+	0x66c4ff96, 0x51716443, 0xdd2fc3b, 0xb5696da7, 0xbbeb3ac5, 0x5c53d204, 0xd32608ce, 0x7279b9ec,
+	0xf4188ecf, 0xf7d793db, 0x332cc491, 0xab76ae15, 0x9bebe727, 0x18a01384, 0x5be9f8a7, 0x5f90a754,
+	0x39b663c0, 0x36673c83, 0x7c92f514, 0x9d7d94d7, 0xe2e8d9aa, 0x5f7e9ea9, 0x7abd4551, 0x569e05da,
+	0x40a25632, 0x3df5a9a5, 0xbab37d80, 0x454286dc, 0x3f5d4e78, 0x3d7b75d, 0xb1fe4af7, 0xa5ab26a3,
+}
+
+const hgCurBranch2OrdersHex = "0f0704000908030a060b050d0e010c020f05080c0009020103070e060b0a0d04060500070c000a04080f010b0d09020e060b02050403080101070a000d0c090e0d070e0f0b0208030c0509010004060a0d0902060f0b0a040807000c0503010e0c090f07060f030e020d0405010b0a000c050a090e0802040407030f01060b000b0f0408020a0700090d06010e03050c0b060a0508020c03070f0e090d0001040906080f050800040a0b030d01020c0e090d0c0604070a03030f00080105020e01000d0f090a0b0e0402080703060c0501080a0c0f0905060b000304020e070d04080f000c0f0e0d0a01060207090503040205080d0b0a0606000e0f070c09030a08040f000b01060d0c0709030e05020a070b050f00020e0108030d0c0609040d070f08050f06040b0a0e0c090002030d0c020704010b0e0e08060f09050003"
+
+func hgCurSumMd5(data []byte) uint32 {
+	check := uint32(0x20220420)
+	for i := 0; i < 12; i++ {
+		var temp uint32
+		if i&1 == 0 {
+			temp = (check >> 3) ^ check
+			check = uint32(data[i]) ^ (check << 7)
+		} else {
+			temp = (check >> 5) ^ check
+			check = ^(uint32(data[i]) | (check << 11))
+		}
+		check ^= temp
+	}
+	return (check | 4) ^ 0x1000000
+}
+
+func hgCurMd5V3Step(kind int, a, b, c, d, m, constant uint32, shift uint) uint32 {
+	var f uint32
+	switch kind {
+	case 0:
+		f = (b & c) | (^b & d)
+	case 1:
+		f = (b & d) | (c & ^d)
+	case 2:
+		f = b ^ c ^ d
+	default:
+		f = c ^ (b | ^d)
+	}
+	sum := a + f + m + constant
+	return b + (sum<<shift | sum>>(32-shift))
+}
+
+func hgCurMd5SumV3(message []byte, countV2 uint32, orders []byte, countV1 uint32) []byte {
+	ror := func(v, n uint32) uint32 { n &= 31; return v>>n | v<<((32-n)&31) }
+	var sv [64]uint32
+	for i, v := range hgCurBranch2SV {
+		sv[i] = ror(v, countV1)
+	}
+	start := [4]uint32{ror(0x79e0f2fb, countV2), ror(0xc8b52570, countV2), ror(0xebc2f8cd, countV2), ror(0x7c104d93, countV2)}
+	endCount := (countV2 + 6) & 255
+	end := [4]uint32{ror(0x19be4866, endCount), ror(0xe85986b4, endCount), ror(0xe19b326e, endCount), ror(0x71d1d7d4, endCount)}
+	var m [16]uint32
+	for i := 0; i < 16; i++ {
+		m[i] = binary.LittleEndian.Uint32(message[i*4:])
+	}
+	a, b, c, d := start[0], start[1], start[2], start[3]
+	shifts := [4][16]uint{
+		{7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22},
+		{5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20},
+		{4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23},
+		{6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21},
+	}
+	for kind := 0; kind < 4; kind++ {
+		offset := kind * 16
+		for i := 0; i < 16; i++ {
+			word := m[orders[offset+i]]
+			constant := sv[offset+i]
+			shift := shifts[kind][i]
+			switch i & 3 {
+			case 0:
+				a = hgCurMd5V3Step(kind, a, b, c, d, word, constant, shift)
+			case 1:
+				d = hgCurMd5V3Step(kind, d, a, b, c, word, constant, shift)
+			case 2:
+				c = hgCurMd5V3Step(kind, c, d, a, b, word, constant, shift)
+			default:
+				b = hgCurMd5V3Step(kind, b, c, d, a, word, constant, shift)
+			}
+		}
+	}
+	out := make([]byte, 0, 20)
+	for i, v := range [4]uint32{a, b, c, d} {
+		out = append(out, hgCurLE32((start[i]+v)^end[i])...)
+	}
+	return append(out, hgCurLE32(hgCurSumMd5(out))...)
+}
+
+// input 与 hgCurFactor 相同：sm3(query) 32 字节 + md5(body) 16 字节 + le32(ts) 4 字节。
+func hgCurFactorBranch2(input []byte, seconds uint32, iv uint32) []byte {
+	v := (iv & 13) * 86
+	ivV0 := int(((v >> 15) & 255) + ((v >> 8) & 255))
+	n1 := [5]uint32{0x8980f29b, 0xeb549c7f, 0xb08726db, 0xd40cb5e6, 0xe8f559e4}[ivV0]
+	countV1 := (n1 + seconds + 1) & 255
+	countV2 := n1 + seconds
+	shift := (countV2 + 5) & 7
+	seed := [8]uint32{0x84, 0x96, 0x77, 0x9d, 0xd4, 0x15, 0x0b, 0xf8}
+	message := append([]byte(nil), input...)
+	for _, value := range seed {
+		message = append(message, byte(((value|(value<<8))>>shift)&255))
+	}
+	message = append(message, 0xa0, 0x01, 0x00, 0x00)
+	orders, _ := hex.DecodeString(hgCurBranch2OrdersHex)
+	return hgCurMd5SumV3(message, countV2, orders[ivV0<<6:(ivV0+1)<<6], countV1)
+}
+
 func hgCurGorgon(query string, digest []byte, t uint64, nonce uint16, flags uint16) string {
 	key := []int{0x4a, int(flags & 255), 0x16, int(nonce >> 8), 0x47, 0x6c, int(flags >> 8), int(nonce & 255)}
 	table := make([]int, 256)
@@ -622,6 +732,25 @@ func hgCurProtobuf(t uint32, deviceID, version string, nonce uint32, factor, has
 }
 
 func hgCurSign(pairs [][2]string, nowMillis int64, deviceID, versionName string, body, entropy []byte) (string, map[string]string, error) {
+	return hgCurSignBranch(pairs, nowMillis, deviceID, versionName, body, entropy, 0)
+}
+
+// hgCurSignBranch 与 hgCurSign 相同，但可指定签名分支：读接口与登录用分支 0，
+// 账号写接口（收藏/进度上报）必须用分支 2，否则服务端会静默丢弃写入
+// （照 GuoDuo account-feed.cjs signedPostRaw 的 branchOf===2 注释）。
+func hgCurSignBranch(pairs [][2]string, nowMillis int64, deviceID, versionName string, body, entropy []byte, branch int) (string, map[string]string, error) {
+	return hgCurSignInternal(pairs, nowMillis, deviceID, versionName, body, entropy, branch, true)
+}
+
+// hgCurSignBranchNoTS 同 hgCurSignBranch，但 query 不带 ts（passport 登录接口的形态，照 GuoDuo phone-login.cjs）。
+func hgCurSignBranchNoTS(pairs [][2]string, nowMillis int64, deviceID, versionName string, body, entropy []byte, branch int) (string, map[string]string, error) {
+	return hgCurSignInternal(pairs, nowMillis, deviceID, versionName, body, entropy, branch, false)
+}
+
+func hgCurSignInternal(pairs [][2]string, nowMillis int64, deviceID, versionName string, body, entropy []byte, branch int, includeTS bool) (string, map[string]string, error) {
+	if branch != 0 && branch != 2 {
+		return "", nil, errHGCurrentBad
+	}
 	ent := entropy
 	if ent == nil {
 		ent = make([]byte, 24)
@@ -643,18 +772,29 @@ func hgCurSign(pairs [][2]string, nowMillis int64, deviceID, versionName string,
 	for offset := int64(0); offset < 128; offset++ {
 		ticket := nowMillis + offset
 		t := uint32(ticket / 1000)
-		q := append(append([][2]string{}, base...), [2]string{"ts", fmt.Sprintf("%d", t)}, [2]string{"_rticket", fmt.Sprintf("%d", ticket)})
+		q := append([][2]string{}, base...)
+		if includeTS {
+			q = append(q, [2]string{"ts", fmt.Sprintf("%d", t)})
+		}
+		q = append(q, [2]string{"_rticket", fmt.Sprintf("%d", ticket)})
 		query := hgCurEncodeQuery(q)
 		if len(query) > 32768 {
 			return "", nil, errHGCurrentBad
 		}
 		hash := hgCurSM3([]byte(query))
 		input := append(append(append([]byte{}, hash...), digest[:]...), hgCurLE32(t)...)
-		selector := int(hgCurGetIV(0x20230928, input) & 15)
-		if selector%3 != 0 {
+		iv := hgCurGetIV(0x20230928, input)
+		selector := int(iv & 15)
+		if selector%3 != branch {
 			continue
 		}
-		f, err := hgCurFactor(input, t, selector)
+		var f []byte
+		var err error
+		if branch == 2 {
+			f = hgCurFactorBranch2(input, t, iv)
+		} else {
+			f, err = hgCurFactor(input, t, selector)
+		}
 		if err != nil {
 			return "", nil, err
 		}

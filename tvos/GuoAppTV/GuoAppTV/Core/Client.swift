@@ -358,4 +358,83 @@ actor CoreClient {
     func cancelPlayback() async throws {
         _ = try await call(["action": "cancelPlayback", "sequence": nextSequence()])
     }
+
+    // MARK: - 红果账号（与 guoapp2 core_bridge 的 hongguoAccount 对齐）
+    //
+    // 会话 cookie 只存在核心 dataDir，永不返回到这一层；手机号/验证码只在
+    // 登录那一次请求里传给核心，不落盘、不打日志。
+
+    private func hongguoAccount(_ command: String, input: [String: Any] = [:]) async throws -> [String: Any] {
+        try await call(["action": "hongguoAccount", "command": command, "hongguoAccount": input])
+    }
+
+    func hongguoAccountStatus() async throws -> HongguoAccount {
+        HongguoAccount(dict: try await hongguoAccount("status"))
+    }
+
+    func hongguoQrStart() async throws -> HongguoQrLogin {
+        HongguoQrLogin(dict: try await hongguoAccount("qrStart"))
+    }
+
+    func hongguoQrPoll(loginId: String) async throws -> HongguoLoginStep {
+        HongguoLoginStep(dict: try await hongguoAccount("qrPoll", input: ["loginId": loginId]))
+    }
+
+    func hongguoQrCancel(loginId: String) async {
+        _ = try? await hongguoAccount("qrCancel", input: ["loginId": loginId])
+    }
+
+    func hongguoPhoneSend(phone: String) async throws {
+        _ = try await hongguoAccount("phoneSend", input: ["phone": phone])
+    }
+
+    func hongguoPhoneLogin(code: String) async throws -> HongguoLoginStep {
+        HongguoLoginStep(dict: try await hongguoAccount("phoneLogin", input: ["code": code]))
+    }
+
+    func hongguoPhoneVerify() async throws -> HongguoLoginStep {
+        HongguoLoginStep(dict: try await hongguoAccount("phoneVerify"))
+    }
+
+    func hongguoPhoneCancel() async {
+        _ = try? await hongguoAccount("phoneCancel")
+    }
+
+    func hongguoLogout() async throws -> HongguoAccount {
+        HongguoAccount(dict: try await hongguoAccount("logout"))
+    }
+
+    func hongguoCloudHistory() async throws -> [HongguoCloudHistoryItem] {
+        let data = try await hongguoAccount("history")
+        return (data["items"] as? [Any] ?? []).compactMap {
+            ($0 as? [String: Any]).map(HongguoCloudHistoryItem.init(dict:))
+        }
+    }
+
+    func hongguoCloudFavorites() async throws -> [HongguoCloudFavorite] {
+        let data = try await hongguoAccount("favorites")
+        return (data["items"] as? [Any] ?? []).compactMap {
+            ($0 as? [String: Any]).map(HongguoCloudFavorite.init(dict:))
+        }
+    }
+
+    func hongguoCloudReservations() async throws -> [HongguoCloudReservation] {
+        let data = try await hongguoAccount("reservations")
+        return (data["items"] as? [Any] ?? []).compactMap {
+            ($0 as? [String: Any]).map(HongguoCloudReservation.init(dict:))
+        }
+    }
+
+    /// 收藏写回：返回核心回读确认的结果（false = 写了但云端没确认）。
+    func hongguoSetFavorite(seriesId: String, add: Bool) async throws -> Bool {
+        let data = try await hongguoAccount("setFavorite", input: ["seriesId": seriesId, "add": add])
+        return data["confirmed"] as? Bool == true
+    }
+
+    /// 进度写回：episodeId 传 vid，传空时核心按 seriesId+index 查详情解析。
+    func hongguoReportProgress(seriesId: String, episodeId: String, index: Int, positionMs: Int) async throws {
+        _ = try await hongguoAccount("reportProgress", input: [
+            "seriesId": seriesId, "episodeId": episodeId, "index": index, "positionMs": positionMs,
+        ])
+    }
 }
