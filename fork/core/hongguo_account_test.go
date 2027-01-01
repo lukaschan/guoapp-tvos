@@ -1,14 +1,21 @@
 package core
 
 import (
+	"context"
 	"crypto/md5"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -117,6 +124,333 @@ func TestHGAccountPhoneHelpers(t *testing.T) {
 	}
 	if got := hgXor5("24"); got != "3731" {
 		t.Errorf("xor5(24) = %q, want 3731", got)
+	}
+}
+
+func TestHGAccountInternationalPhoneAndWireFormat(t *testing.T) {
+	cases := []struct {
+		raw, canonical, wire string
+		valid                bool
+	}{
+		{"13800138000", "+8613800138000", "+8613800138000", true},
+		{"+86 138 0013 8000", "+8613800138000", "+8613800138000", true},
+		{"+8612800138000", "", "", false},
+		{"+8109012345678", "+8109012345678", "+81090 1234 5678", true},
+		{"+81 90-1234-5678", "+819012345678", "+81901 2345 678", true},
+		{"+8112345678", "", "", false},
+		{"+85261234567", "+85261234567", "+8526123 4567", true},
+		{"+85366123456", "+85366123456", "+8536612 3456", true},
+		{"+886912345678", "+886912345678", "+886912 3456 78", true},
+		{"+600123456789", "+600123456789", "+60012 3456 789", true},
+		{"+60123456789", "+60123456789", "+60123 4567 89", true},
+		{"+6581234567", "+6581234567", "+658123 4567", true},
+		{"+628123456789012", "+628123456789012", "+62812 345 678 901 2", true},
+		{"+95912345678", "+95912345678", "+95912 3456 78", true},
+		{"+639123456789", "+639123456789", "+63912 3456 789", true},
+		{"+84912345678", "+84912345678", "+84912 3456 78", true},
+		{"+85512345678", "+85512345678", "+855123 456 78", true},
+		{"+8201012345678", "+8201012345678", "+82010 1234 5678", true},
+		{"+971501234567", "+971501234567", "+971501 234 567", true},
+		{"+14155551234", "+14155551234", "+14155551234", true},
+		{"+12345", "", "", false},
+	}
+	for _, tc := range cases {
+		got, err := hgNormalizePhone(tc.raw)
+		if (err == nil) != tc.valid || got != tc.canonical {
+			t.Errorf("hgNormalizePhone(%q) = (%q, %v), want (%q, valid=%v)", tc.raw, got, err, tc.canonical, tc.valid)
+			continue
+		}
+		if !tc.valid {
+			continue
+		}
+		if wire := hgPassportWirePhone(got); wire != tc.wire {
+			t.Errorf("hgPassportWirePhone(%q) = %q, want %q", got, wire, tc.wire)
+		}
+		if form := hgPhoneForm(got).Get("mobile"); form != hgXor5(tc.wire) {
+			t.Errorf("hgPhoneForm(%q) mobile = %q, want xor5(%q)", got, form, tc.wire)
+		}
+	}
+}
+
+// 向量来源：aston314/hongguo-tv core/cmd/hongguotv/testdata/passport-international-v124.json
+// （对照 hongguo-player v1.2.4 mode-4 的独立 Python RC4 向量）。
+func TestHGAccountInternationalSignVectors(t *testing.T) {
+	vectors := []struct {
+		query, body, gorgon, argus, ladon string
+		ts                                uint32
+		nonce                             uint16
+	}{
+		{
+			query: "aid=8662&_rticket=1700000000123",
+			body:  "mobile=2e3d3037333437362531303332&mix_mode=1",
+			ts:    1700000000, nonce: 17767,
+			gorgon: "84046745400107befaaa090287763014e58993aa0d31128cabba",
+			argus:  "APFTZQ==", ladon: "ZVPxAA==",
+		},
+		{
+			query: "aid=8662&device_id=7000000000000000001",
+			body:  "",
+			ts:    1700000001, nonce: 4660,
+			gorgon: "840434124001cc6c74159676b409faaf9a63085f75ace5d17743",
+			argus:  "AfFTZQ==", ladon: "ZVPxAQ==",
+		},
+		{
+			query: "aid=8662&iid=7000000000000000002",
+			body:  "code=343736313033&mobile=2e3d333334373625313033323d",
+			ts:    1791994999, nonce: 65535,
+			gorgon: "8404ffff4001c2bd97403d84840808fb85d22a58a82f5df7c697",
+			argus:  "d6zPag==", ladon: "as+sdw==",
+		},
+	}
+	for _, v := range vectors {
+		if got := hgInternationalGorgon(v.query, []byte(v.body), v.ts, v.nonce); got != v.gorgon {
+			t.Errorf("gorgon = %s, want %s", got, v.gorgon)
+		}
+		var pairs [][2]string
+		q, _ := url.ParseQuery(v.query)
+		for k, vs := range q {
+			pairs = append(pairs, [2]string{k, vs[0]})
+		}
+		raw, headers, err := hgSignInternationalPassport(pairs, []byte(v.body), int64(v.ts)*1000+123, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if headers["X-Argus"] != v.argus || headers["X-Ladon"] != v.ladon || headers["X-Medusa"] != "" {
+			t.Fatalf("headers mismatch: argus=%s ladon=%s medusa=%s", headers["X-Argus"], headers["X-Ladon"], headers["X-Medusa"])
+		}
+		gorgonBytes, err := hex.DecodeString(headers["X-Gorgon"])
+		if err != nil || len(gorgonBytes) != 26 {
+			t.Fatalf("bad gorgon %q", headers["X-Gorgon"])
+		}
+		nonce := binary.LittleEndian.Uint16(gorgonBytes[2:4])
+		if got := hgInternationalGorgon(raw, []byte(v.body), v.ts, nonce); got != headers["X-Gorgon"] {
+			t.Errorf("signed gorgon does not bind query/body")
+		}
+		argusBytes, _ := base64.StdEncoding.DecodeString(headers["X-Argus"])
+		ladonBytes, _ := base64.StdEncoding.DecodeString(headers["X-Ladon"])
+		if binary.LittleEndian.Uint32(argusBytes) != v.ts || binary.BigEndian.Uint32(ladonBytes) != v.ts {
+			t.Errorf("timestamp mismatch")
+		}
+		if len(v.body) > 0 {
+			sum := md5.Sum([]byte(v.body))
+			if headers["X-SS-STUB"] != strings.ToUpper(hex.EncodeToString(sum[:])) {
+				t.Errorf("stub mismatch")
+			}
+		} else if headers["X-SS-STUB"] != "" {
+			t.Errorf("unexpected stub for empty body")
+		}
+	}
+}
+
+type hgTestRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn hgTestRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func hgTestJSONResponse(body string, cookies ...string) *http.Response {
+	header := http.Header{"Content-Type": []string{"application/json"}}
+	for _, c := range cookies {
+		header.Add("Set-Cookie", c)
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+// 验证：海外号（+81）发码遇到 1108 人机验证后，复用同一设备直接提交手机 App 获取的验证码登录（含 MFA），
+// 且非 +86 走 mode-4 国际签名与空格分组、+86 保持原 Medusa 分支 0 签名。
+func TestHGAccountInternationalAppCodeFallbackAndMFA(t *testing.T) {
+	hgAccountState.Lock()
+	hgAccountState.loadedPath = ""
+	hgAccountState.session = nil
+	hgAccountState.phone = nil
+	hgAccountState.qr = nil
+	hgAccountState.Unlock()
+	t.Cleanup(func() {
+		hgAccountState.Lock()
+		hgAccountState.loadedPath = ""
+		hgAccountState.session = nil
+		hgAccountState.phone = nil
+		hgAccountState.Unlock()
+	})
+
+	var registerCount int
+	var paths []string
+	var sawSendDeviceID, sawLoginDeviceID string
+	client := &http.Client{Transport: hgTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/service/2/device_register/":
+			registerCount++
+			return hgTestJSONResponse(`{"device_id_str":"7000000000000000101","install_id_str":"7000000000000000202"}`), nil
+		case "/passport/mobile/send_code/v1/":
+			sawSendDeviceID = r.URL.Query().Get("device_id")
+			if r.Header.Get("X-Medusa") != "" || r.Header.Get("X-Argus") == "" || r.Header.Get("X-TT-Trace-Id") == "" {
+				t.Errorf("send_code for +81 used wrong signature headers")
+			}
+			body, _ := io.ReadAll(r.Body)
+			form, _ := url.ParseQuery(string(body))
+			if form.Get("mobile") != hgXor5("+81090 1234 5678") {
+				t.Errorf("send_code mobile = %q, want xor5(+81090 1234 5678)", form.Get("mobile"))
+			}
+			return hgTestJSONResponse(`{"message":"error","data":{"error_code":1108,"description":"需要人机验证"}}`), nil
+		case "/passport/mobile/sms_login/":
+			sawLoginDeviceID = r.URL.Query().Get("device_id")
+			if r.Header.Get("X-Medusa") != "" || r.Header.Get("X-Argus") == "" {
+				t.Errorf("sms_login for +81 used wrong signature headers")
+			}
+			body, _ := io.ReadAll(r.Body)
+			form, _ := url.ParseQuery(string(body))
+			if form.Get("mobile") != hgXor5("+81090 1234 5678") || form.Get("code") != hgXor5("012345") {
+				t.Errorf("sms_login lost mobile format or leading-zero code")
+			}
+			if form.Get("verify_ticket") == "" {
+				return hgTestJSONResponse(`{"message":"error","data":{"error_code":1057,"encrypt_uid":"enc1","sms_code_key":"key1","event_params":{"log_id":"log1"},"verify_ways":[{"verify_way":"upsms","channel_mobile":"10690000","sms_content":"YZM"}]}}`), nil
+			}
+			return hgTestJSONResponse(`{"message":"success","data":{"user_id_str":"90001"}}`, "sessionid=s123; Path=/"), nil
+		case "/passport/upsms/verify/":
+			if r.Header.Get("X-Medusa") != "" || r.Header.Get("X-Argus") == "" {
+				t.Errorf("upsms verify for +81 used wrong signature headers")
+			}
+			return hgTestJSONResponse(`{"message":"success","data":{"ticket":"tkt1"}}`), nil
+		case "/reading/user/info/v1/":
+			return hgTestJSONResponse(`{"code":0,"data":{"biz_user_id":"90001","user_name":"日本测试用户"}}`), nil
+		default:
+			t.Fatalf("unexpected request path: %s", r.URL.Path)
+			return nil, nil
+		}
+	})}
+
+	downloader := &Downloader{cfg: Config{dataDir: t.TempDir()}, client: client}
+	ctx := context.Background()
+
+	// 1. 发码遇 1108 人机验证：报错带 1108，同时保留已注册设备供 App 取码兜底。
+	_, err := downloader.hgPhoneSend(ctx, "+8109012345678")
+	if err == nil || !strings.Contains(err.Error(), "1108") {
+		t.Fatalf("sendCode err = %v, want error containing 1108", err)
+	}
+	// 2. 直接用红果 App 收到的验证码（含前导 0）登录 → 触发上行短信 MFA，且复用发码设备。
+	step, err := downloader.hgPhoneLogin(ctx, "+8109012345678", "012345")
+	if err != nil || step["status"] != "mfa" || step["mfaNumber"] != "10690000" {
+		t.Fatalf("phoneLogin = (%+v, %v), want mfa", step, err)
+	}
+	if registerCount != 1 || sawSendDeviceID != sawLoginDeviceID {
+		t.Errorf("device not reused across 1108 fallback: registers=%d send=%q login=%q", registerCount, sawSendDeviceID, sawLoginDeviceID)
+	}
+	// 3. MFA 校验通过 → 完成登录并落盘。
+	done, err := downloader.hgPhoneVerify(ctx)
+	if err != nil || done["status"] != "signed-in" || done["name"] != "日本测试用户" {
+		t.Fatalf("phoneVerify = (%+v, %v), want signed-in", done, err)
+	}
+}
+
+// 验证：跳过 sendCode，直接传海外号 + 红果 App 验证码也能按需注册设备完成登录。
+func TestHGAccountDirectAppCodeLoginWithoutSend(t *testing.T) {
+	hgAccountState.Lock()
+	hgAccountState.loadedPath = ""
+	hgAccountState.session = nil
+	hgAccountState.phone = nil
+	hgAccountState.Unlock()
+	t.Cleanup(func() {
+		hgAccountState.Lock()
+		hgAccountState.loadedPath = ""
+		hgAccountState.session = nil
+		hgAccountState.phone = nil
+		hgAccountState.Unlock()
+	})
+
+	var sawCNMedusa bool
+	client := &http.Client{Transport: hgTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/service/2/device_register/":
+			return hgTestJSONResponse(`{"device_id_str":"7000000000000000301","install_id_str":"7000000000000000402"}`), nil
+		case "/passport/mobile/sms_login/":
+			body, _ := io.ReadAll(r.Body)
+			form, _ := url.ParseQuery(string(body))
+			if form.Get("mobile") == hgXor5("+8613800138000") {
+				sawCNMedusa = r.Header.Get("X-Medusa") != ""
+			}
+			return hgTestJSONResponse(`{"message":"success","data":{"user_id_str":"90002"}}`, "sessionid=s456; Path=/"), nil
+		case "/reading/user/info/v1/":
+			return hgTestJSONResponse(`{"code":0,"data":{"biz_user_id":"90002","user_name":"直登用户"}}`), nil
+		default:
+			t.Fatalf("unexpected request path: %s", r.URL.Path)
+			return nil, nil
+		}
+	})}
+	downloader := &Downloader{cfg: Config{dataDir: t.TempDir()}, client: client}
+	ctx := context.Background()
+
+	// 未调用 sendCode 直接用 +81 + App 验证码登录。
+	done, err := downloader.hgPhoneLogin(ctx, "+819012345678", "123456")
+	if err != nil || done["status"] != "signed-in" {
+		t.Fatalf("direct +81 login = (%+v, %v), want signed-in", done, err)
+	}
+	// 切回 +86 号码：仍走原 Medusa 分支 0 签名。
+	doneCN, err := downloader.hgPhoneLogin(ctx, "13800138000", "654321")
+	if err != nil || doneCN["status"] != "signed-in" || !sawCNMedusa {
+		t.Fatalf("direct +86 login = (%+v, %v) sawCNMedusa=%v", doneCN, err, sawCNMedusa)
+	}
+}
+
+// 并发安全验证：多协程同时调用同一手机号的发码/登录/校验，-race 下不得出现 map 并发读写或 nil 解引用。
+func TestHGAccountPhoneConcurrentSafety(t *testing.T) {
+	hgAccountState.Lock()
+	hgAccountState.loadedPath = ""
+	hgAccountState.session = nil
+	hgAccountState.phone = nil
+	hgAccountState.Unlock()
+	t.Cleanup(func() {
+		hgAccountState.Lock()
+		hgAccountState.loadedPath = ""
+		hgAccountState.session = nil
+		hgAccountState.phone = nil
+		hgAccountState.Unlock()
+	})
+
+	client := &http.Client{Transport: hgTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/service/2/device_register/":
+			return hgTestJSONResponse(`{"device_id_str":"7000000000000000501","install_id_str":"7000000000000000602"}`), nil
+		case "/passport/mobile/send_code/v1/":
+			return hgTestJSONResponse(`{"message":"error","data":{"error_code":1105,"description":"滑动滑块进行验证"}}`, "store-region=cn; Path=/"), nil
+		case "/passport/mobile/sms_login/":
+			return hgTestJSONResponse(`{"message":"error","data":{"error_code":1057,"encrypt_uid":"enc1","sms_code_key":"key1","event_params":{"log_id":"log1"},"verify_ways":[{"verify_way":"upsms","channel_mobile":"10690000","sms_content":"YZM"}]}}`, "tt_csrf=abc; Path=/"), nil
+		case "/passport/upsms/verify/":
+			return hgTestJSONResponse(`{"message":"error","data":{"error_code":1045}}`), nil
+		default:
+			return hgTestJSONResponse(`{"code":0,"data":{}}`), nil
+		}
+	})}
+	downloader := &Downloader{cfg: Config{dataDir: t.TempDir()}, client: client}
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_, _ = downloader.hgPhoneSend(ctx, "+8109012345678")
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = downloader.hgPhoneLogin(ctx, "+8109012345678", "012345")
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = downloader.hgPhoneVerify(ctx)
+		}()
+	}
+	wg.Wait()
+	hgAccountState.Lock()
+	gotPhone := ""
+	if hgAccountState.phone != nil {
+		gotPhone = hgAccountState.phone.phone
+	}
+	hgAccountState.Unlock()
+	if gotPhone != "+8109012345678" {
+		t.Fatalf("concurrent phone state = %q, want +8109012345678", gotPhone)
 	}
 }
 

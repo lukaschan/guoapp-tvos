@@ -105,9 +105,10 @@ struct MyListView: View {
                 }
                 Spacer()
                 TVSecondaryButton(title: sync.loading ? "同步中…" : "刷新同步", icon: "arrow.clockwise") {
+                    guard !sync.loading else { return }
                     sync.syncAll()
                 }
-                .disabled(sync.loading)
+                .opacity(sync.loading ? 0.5 : 1)
                 TVSecondaryButton(title: "退出登录", icon: "person.crop.circle.badge.xmark") {
                     sync.logout()
                 }
@@ -128,6 +129,7 @@ struct MyListView: View {
             }
         }
         .padding(.horizontal, 80)
+        .focusSection()
     }
 
     private var syncStatusText: String {
@@ -219,8 +221,10 @@ struct MyListView: View {
                         .foregroundColor(TVTheme.textSecondary)
                     TVSecondaryLink(title: "登录红果", icon: "qrcode", value: HongguoLoginRoute())
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 80)
                 .padding(.vertical, 12)
+                .focusSection()
             } else if sync.cloudReservations.isEmpty {
                 Text(sync.loading ? "正在同步红果预约…" : "还没有预约的剧，在红果 App 里预约后点「刷新同步」")
                     .font(.system(size: TVTheme.TextSize.body))

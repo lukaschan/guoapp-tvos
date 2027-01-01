@@ -21,10 +21,15 @@ struct HongguoLoginView: View {
     @State private var qr: HongguoQrLogin?
     @State private var qrTask: Task<Void, Never>?
 
-    // 手机号
+    // 手机号（默认 +86，记住上次所选国家/地区区号）
+    @AppStorage("hongguoPhoneCountryCode") private var savedCountryCode = HongguoPhoneLogic.defaultCountryCode
+    @State private var customArea = ""
+    @State private var showCountryPicker = false
     @State private var phone = ""
     @State private var code = ""
     @State private var sent = false
+    @State private var showAppCodeGuide = false
+    @State private var captchaRequired = false
     @State private var cooldown = 0
     @State private var mfa: HongguoLoginStep?
     @State private var mfaTask: Task<Void, Never>?
@@ -45,6 +50,8 @@ struct HongguoLoginView: View {
                     TVChip(title: "扫码登录", isSelected: mode == .qr) { switchMode(.qr) }
                     TVChip(title: "手机号登录", isSelected: mode == .phone) { switchMode(.phone) }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .focusSection()
                 if let error {
                     Text(error)
                         .font(.system(size: TVTheme.TextSize.body))
@@ -60,6 +67,19 @@ struct HongguoLoginView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(TVTheme.background)
+        .sheet(isPresented: $showCountryPicker) {
+            TVOptionSheet(
+                title: "选择国家 / 地区",
+                options: countryPickerOptions,
+                selection: countryPickerSelection
+            )
+        }
+        .onAppear {
+            if HongguoPhoneLogic.country(forCode: savedCountryCode) == nil,
+               savedCountryCode != HongguoPhoneLogic.customCountryOption {
+                customArea = HongguoPhoneLogic.digitsOnly(savedCountryCode)
+            }
+        }
         .task { await startQr() }
         .onDisappear { cancelFlows() }
     }
@@ -141,35 +161,193 @@ struct HongguoLoginView: View {
 
     // MARK: - 手机号
 
+    private var isCustomCountry: Bool {
+        savedCountryCode == HongguoPhoneLogic.customCountryOption
+            || HongguoPhoneLogic.country(forCode: savedCountryCode) == nil
+    }
+
+    private var effectiveCountryCode: String {
+        if let preset = HongguoPhoneLogic.country(forCode: savedCountryCode) {
+            return preset.code
+        }
+        return HongguoPhoneLogic.normalizeCountryCode(customArea) ?? ""
+    }
+
+    private var countryButtonTitle: String {
+        if let preset = HongguoPhoneLogic.country(forCode: savedCountryCode) {
+            return "\(preset.name) \(preset.code)"
+        }
+        if let custom = HongguoPhoneLogic.normalizeCountryCode(customArea) {
+            return "其他 \(custom)"
+        }
+        return "其他区号"
+    }
+
+    private var countryPickerOptions: [TVOption<String>] {
+        HongguoPhoneCountry.presets.map { TVOption(value: $0.code, label: $0.optionLabel) }
+            + [TVOption(value: HongguoPhoneLogic.customCountryOption, label: "其他国家 / 地区（手动输入区号）")]
+    }
+
+    private var countryPickerSelection: Binding<String> {
+        Binding(
+            get: {
+                HongguoPhoneLogic.country(forCode: savedCountryCode)?.code ?? HongguoPhoneLogic.customCountryOption
+            },
+            set: { newValue in
+                savedCountryCode = newValue
+                if newValue != HongguoPhoneLogic.customCountryOption {
+                    customArea = ""
+                }
+                sent = false
+                error = nil
+                captchaRequired = false
+            }
+        )
+    }
+
+    private var phoneBinding: Binding<String> {
+        Binding(
+            get: { phone },
+            set: { newValue in
+                if newValue != phone {
+                    phone = newValue
+                    sent = false
+                }
+            }
+        )
+    }
+
+    private var customAreaBinding: Binding<String> {
+        Binding(
+            get: { customArea },
+            set: { newValue in
+                let filtered = String(HongguoPhoneLogic.digitsOnly(newValue).prefix(3))
+                if filtered != customArea {
+                    customArea = filtered
+                    sent = false
+                }
+            }
+        )
+    }
+
+    private var validatedPhone: Result<String, HongguoPhoneValidationError> {
+        HongguoPhoneLogic.validate(countryCode: effectiveCountryCode, rawLocal: phone)
+    }
+
+    private var canSubmitLogin: Bool {
+        if case .success = validatedPhone {
+            return HongguoPhoneLogic.isValidCode(code)
+        }
+        return false
+    }
+
     @ViewBuilder
     private var phonePane: some View {
         if let mfa {
             mfaPane(mfa)
         } else {
-            VStack(alignment: .leading, spacing: 24) {
-                field(title: "手机号", text: $phone, placeholder: "11 位手机号")
-                HStack(spacing: 20) {
-                    field(title: "验证码", text: $code, placeholder: "短信验证码")
-                        .frame(width: 420)
-                    TVSecondaryButton(
-                        title: cooldown > 0 ? "\(cooldown) 秒后重发" : (sent ? "重新发送" : "发送验证码"),
-                        icon: "message"
-                    ) {
-                        Task { await sendCode() }
+            let leftColumnWidth: CGFloat = isCustomCountry ? 860 : 800
+            HStack(alignment: .top, spacing: 44) {
+                VStack(alignment: .leading, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("手机号")
+                            .font(.system(size: TVTheme.TextSize.caption, weight: .semibold))
+                            .foregroundColor(TVTheme.textSecondary)
+                        HStack(spacing: 16) {
+                            TVSecondaryButton(title: countryButtonTitle, icon: "globe") {
+                                guard !busy else { return }
+                                showCountryPicker = true
+                            }
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .opacity(busy ? 0.5 : 1)
+                            if isCustomCountry {
+                                TextField("区号", text: customAreaBinding)
+                                    .keyboardType(.numberPad)
+                                    .font(.system(size: TVTheme.TextSize.body))
+                                    .padding(.horizontal, 22)
+                                    .padding(.vertical, 18)
+                                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(TVTheme.surface))
+                                    .frame(width: 190)
+                            }
+                            TextField(HongguoPhoneLogic.placeholder(forCode: effectiveCountryCode), text: phoneBinding)
+                                .keyboardType(.numberPad)
+                                .font(.system(size: TVTheme.TextSize.body))
+                                .padding(.horizontal, 28)
+                                .padding(.vertical, 18)
+                                .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(TVTheme.surface))
+                                .frame(width: isCustomCountry ? 380 : 460)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .focusSection()
                     }
-                    .disabled(busy || cooldown > 0)
-                    .opacity(cooldown > 0 ? 0.5 : 1)
+                    HStack(alignment: .bottom, spacing: 20) {
+                        field(title: "验证码", text: $code, placeholder: "短信验证码", width: 420)
+                        TVSecondaryButton(
+                            title: cooldown > 0 ? "\(cooldown) 秒后重发" : (sent ? "重新发送" : "发送验证码"),
+                            icon: "message"
+                        ) {
+                            Task { await sendCode() }
+                        }
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .opacity(busy || cooldown > 0 ? 0.5 : 1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .focusSection()
+                    // 不对登录按钮使用 .disabled(!canSubmitLogin)：tvOS 上动态由禁用切可用
+                    // 会触发焦点系统缓存卡死；撑满左栏的 focusSection 确保从「验证码」或「发送验证码」下移均可直达。
+                    HStack {
+                        TVPrimaryButton(title: "登录", icon: "person.crop.circle", isLoading: busy) {
+                            Task { await login() }
+                        }
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .opacity(canSubmitLogin && !busy ? 1 : 0.6)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .focusSection()
                 }
-                TVPrimaryButton(title: "登录", icon: "person.crop.circle", isLoading: busy) {
-                    Task { await login() }
+                .frame(width: leftColumnWidth, alignment: .leading)
+                if showAppCodeGuide || effectiveCountryCode != HongguoPhoneLogic.defaultCountryCode {
+                    appCodeGuideCard
                 }
-                .disabled(busy || !sent)
-                .opacity(sent ? 1 : 0.5)
             }
         }
     }
 
-    private func field(title: String, text: Binding<String>, placeholder: String) -> some View {
+    private var appCodeGuideCard: some View {
+        let displayCode = effectiveCountryCode.isEmpty ? "对应区号" : effectiveCountryCode
+        let localDigits = HongguoPhoneLogic.digitsOnly(phone)
+        let numberHint = localDigits.isEmpty ? "你的手机号" : localDigits
+        return VStack(alignment: .leading, spacing: 14) {
+            Text(captchaRequired ? "发码需要人机验证？用手机「红果短剧」App 获取验证码" : "用手机「红果短剧」App 获取验证码")
+                .font(.system(size: TVTheme.TextSize.callout, weight: .bold))
+                .foregroundColor(captchaRequired ? TVTheme.accent : TVTheme.textPrimary)
+            Text("1. 打开手机上的「红果短剧」App 进入登录页，区号选 \(displayCode)，输入手机号 \(numberHint)，点「获取验证码」（有滑块验证就在 App 里完成）。")
+                .font(.system(size: TVTheme.TextSize.caption))
+                .foregroundColor(TVTheme.textSecondary)
+            Text("2. 收到短信后不要在手机 App 里填写，把验证码填到左侧「验证码」框，直接点「登录」。")
+                .font(.system(size: TVTheme.TextSize.caption))
+                .foregroundColor(TVTheme.textSecondary)
+            Text("3. 验证码几分钟内有效，过期了在手机 App 里重新获取即可。")
+                .font(.system(size: TVTheme.TextSize.caption))
+                .foregroundColor(TVTheme.textTertiary)
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 24)
+        .frame(maxWidth: 720, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(TVTheme.surfaceDim)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(captchaRequired ? TVTheme.accent.opacity(0.6) : TVTheme.surface, lineWidth: 2)
+                )
+        )
+    }
+
+    private func field(title: String, text: Binding<String>, placeholder: String, width: CGFloat = 560) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(title)
                 .font(.system(size: TVTheme.TextSize.caption, weight: .semibold))
@@ -180,16 +358,17 @@ struct HongguoLoginView: View {
                 .padding(.horizontal, 28)
                 .padding(.vertical, 18)
                 .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(TVTheme.surface))
-                .frame(width: 560)
+                .frame(width: width)
         }
     }
 
     private func mfaPane(_ step: HongguoLoginStep) -> some View {
-        VStack(alignment: .leading, spacing: 24) {
+        let displayPhone = HongguoPhoneLogic.displayNumber(countryCode: effectiveCountryCode, rawLocal: phone)
+        return VStack(alignment: .leading, spacing: 24) {
             Text("红果要求短信验证")
                 .font(.system(size: TVTheme.TextSize.headline, weight: .bold))
                 .foregroundColor(TVTheme.textPrimary)
-            Text("用刚才填的手机号，向 \(step.mfaNumber) 发送下面这条短信。发出后这里会自动登录。")
+            Text("用刚才填的手机号（\(displayPhone)），向 \(step.mfaNumber) 发送下面这条短信。发出后这里会自动登录。")
                 .font(.system(size: TVTheme.TextSize.body))
                 .foregroundColor(TVTheme.textSecondary)
             Text(step.mfaContent)
@@ -201,20 +380,28 @@ struct HongguoLoginView: View {
             TVPrimaryButton(title: "立即验证", icon: "checkmark.circle", isLoading: busy) {
                 Task { await verify(manual: true) }
             }
-            .disabled(busy)
+            .opacity(busy ? 0.6 : 1)
         }
     }
 
     private func sendCode() async {
-        let digits = phone.filter(\.isNumber)
-        guard digits.count == 11 else {
-            error = "请输入正确的 11 位手机号"
+        guard !busy, cooldown == 0 else { return }
+        let canonical: String
+        switch validatedPhone {
+        case .success(let value):
+            canonical = value
+        case .failure(let validationError):
+            error = validationError.localizedDescription
             return
+        }
+        if isCustomCountry, !effectiveCountryCode.isEmpty {
+            savedCountryCode = effectiveCountryCode
         }
         busy = true
         error = nil
+        captchaRequired = false
         do {
-            try await CoreClient.shared.hongguoPhoneSend(phone: digits)
+            try await CoreClient.shared.hongguoPhoneSend(phone: canonical)
             sent = true
             busy = false
             cooldown = 60
@@ -227,15 +414,35 @@ struct HongguoLoginView: View {
             }
         } catch {
             busy = false
-            self.error = error.localizedDescription
+            let message = error.localizedDescription
+            self.error = message
+            showAppCodeGuide = true
+            captchaRequired = HongguoPhoneLogic.isCaptchaError(message)
         }
     }
 
     private func login() async {
+        guard !busy else { return }
+        let canonical: String
+        switch validatedPhone {
+        case .success(let value):
+            canonical = value
+        case .failure(let validationError):
+            error = validationError.localizedDescription
+            return
+        }
+        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard HongguoPhoneLogic.isValidCode(trimmedCode) else {
+            error = "请输入短信里的验证码"
+            return
+        }
+        if isCustomCountry, !effectiveCountryCode.isEmpty {
+            savedCountryCode = effectiveCountryCode
+        }
         busy = true
         error = nil
         do {
-            let step = try await CoreClient.shared.hongguoPhoneLogin(code: code.trimmingCharacters(in: .whitespaces))
+            let step = try await CoreClient.shared.hongguoPhoneLogin(phone: canonical, code: trimmedCode)
             busy = false
             if step.signedIn {
                 finish(step.account)
@@ -268,7 +475,10 @@ struct HongguoLoginView: View {
     }
 
     private func verify(manual: Bool) async {
-        if manual { busy = true }
+        if manual {
+            guard !busy else { return }
+            busy = true
+        }
         do {
             let step = try await CoreClient.shared.hongguoPhoneVerify()
             if step.signedIn {
