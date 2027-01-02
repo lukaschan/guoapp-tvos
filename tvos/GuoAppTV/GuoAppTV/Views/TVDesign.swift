@@ -601,37 +601,60 @@ struct TVOptionSheet<Value: Hashable>: View {
             Text(title)
                 .font(.system(size: TVTheme.TextSize.headline, weight: .semibold))
                 .padding(.bottom, 16)
-            ForEach(options) { option in
-                Button {
-                    selection = option.value
-                    dismiss()
-                } label: {
-                    HStack {
-                        Text(option.label)
-                            .font(.system(size: TVTheme.TextSize.body, weight: option.value == selection ? .semibold : .regular))
-                        Spacer()
-                        if option.value == selection {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: TVTheme.TextSize.caption, weight: .semibold))
-                                .foregroundColor(TVTheme.accent)
+            if options.count > 8 {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            optionButtons
+                        }
+                        .padding(.vertical, 8)
+                    }
+                    .frame(maxHeight: 720)
+                    .onAppear {
+                        DispatchQueue.main.async {
+                            proxy.scrollTo(selection, anchor: .center)
                         }
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 18)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(focused == option.value ? TVTheme.surfaceBright : .clear)
-                    )
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(TVPressButtonStyle())
-                .focused($focused, equals: option.value)
+            } else {
+                optionButtons
             }
         }
         .padding(32)
-        .frame(width: 560)
+        .frame(width: options.count > 8 ? 620 : 560)
         .onAppear {
             DispatchQueue.main.async { focused = selection }
+        }
+    }
+
+    @ViewBuilder
+    private var optionButtons: some View {
+        ForEach(options) { option in
+            Button {
+                selection = option.value
+                dismiss()
+            } label: {
+                HStack {
+                    Text(option.label)
+                        .font(.system(size: TVTheme.TextSize.body, weight: option.value == selection ? .semibold : .regular))
+                    Spacer()
+                    if option.value == selection {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: TVTheme.TextSize.caption, weight: .semibold))
+                            .foregroundColor(TVTheme.accent)
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 18)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(focused == option.value ? TVTheme.surfaceBright : .clear)
+                )
+                .contentShape(Rectangle())
+            }
+            .id(option.value)
+            .buttonStyle(TVPressButtonStyle())
+            .focused($focused, equals: option.value)
         }
     }
 }

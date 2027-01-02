@@ -11,11 +11,15 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/rand"
+	"crypto/rc4"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"net/http"
 	"net/url"
 	"os"
@@ -106,6 +110,7 @@ func (session *hgAccountSession) status() hgAccountStatus {
 }
 
 type hgPhoneLoginState struct {
+	mu      sync.Mutex
 	device  *hgAccountDevice
 	cookies map[string]string
 	token   string
@@ -786,22 +791,140 @@ func (downloader *Downloader) hgAccountVerifyAndSave(ctx context.Context, cookie
 	return session.status(), nil
 }
 
-// ── 手机号 + 验证码登录（照 GuoDuo phone-login.cjs）──────────────────
+// ── 手机号 + 验证码登录（照 GuoDuo phone-login.cjs + 非 +86 协议对齐）──
 
-func hgNormalizeCNPhone(raw string) string {
-	digits := strings.Map(func(r rune) rune {
+type hgPhoneCountry struct {
+	Code string
+	Name string
+	Min  int
+	Max  int
+}
+
+// 红果官方登录页支持的 14 个国家/地区（默认中国大陆 +86，长度与分组规则对齐官方）。
+var hgPhoneCountries = []hgPhoneCountry{
+	{Code: "+86", Name: "中国大陆", Min: 11, Max: 11},
+	{Code: "+852", Name: "中国香港", Min: 8, Max: 8},
+	{Code: "+853", Name: "中国澳门", Min: 8, Max: 8},
+	{Code: "+886", Name: "中国台湾", Min: 9, Max: 10},
+	{Code: "+60", Name: "马来西亚", Min: 9, Max: 10},
+	{Code: "+65", Name: "新加坡", Min: 8, Max: 8},
+	{Code: "+62", Name: "印度尼西亚", Min: 10, Max: 13},
+	{Code: "+95", Name: "缅甸", Min: 9, Max: 10},
+	{Code: "+63", Name: "菲律宾", Min: 7, Max: 10},
+	{Code: "+84", Name: "越南", Min: 9, Max: 10},
+	{Code: "+855", Name: "柬埔寨", Min: 8, Max: 9},
+	{Code: "+81", Name: "日本", Min: 9, Max: 11},
+	{Code: "+82", Name: "韩国", Min: 8, Max: 11},
+	{Code: "+971", Name: "阿联酋", Min: 9, Max: 9},
+}
+
+func hgValidCNLocal(local string) bool {
+	return len(local) == 11 && local[0] == '1' && local[1] >= '3' && local[1] <= '9'
+}
+
+func hgPhoneDigits(raw string) string {
+	return strings.Map(func(r rune) rune {
 		if r >= '0' && r <= '9' {
 			return r
 		}
 		return -1
 	}, raw)
+}
+
+func hgNormalizeCNPhone(raw string) string {
+	digits := hgPhoneDigits(raw)
 	if strings.HasPrefix(digits, "86") && len(digits) == 13 {
 		digits = digits[2:]
 	}
-	if len(digits) == 11 && digits[0] == '1' {
+	if hgValidCNLocal(digits) {
 		return "+86" + digits
 	}
 	return ""
+}
+
+func hgPhoneCountryByPrefix(canonical string) (hgPhoneCountry, bool) {
+	var best hgPhoneCountry
+	for _, country := range hgPhoneCountries {
+		if strings.HasPrefix(canonical, country.Code) && len(country.Code) > len(best.Code) {
+			best = country
+		}
+	}
+	return best, best.Code != ""
+}
+
+// hgNormalizePhone 归一手机号为紧凑 E.164（不带 + 按中国大陆 11 位处理，保持向后兼容；
+// 带 + 按国家/地区区号校验，非 +86 保留本地号前导零以与官方红果 App 一致）。
+func hgNormalizePhone(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "+") {
+		if phone := hgNormalizeCNPhone(trimmed); phone != "" {
+			return phone, nil
+		}
+		return "", errors.New("请输入正确的 11 位手机号")
+	}
+	digits := hgPhoneDigits(trimmed)
+	if len(digits) == 0 || digits[0] < '1' || digits[0] > '9' {
+		return "", errors.New("请输入正确的手机号")
+	}
+	canonical := "+" + digits
+	if country, ok := hgPhoneCountryByPrefix(canonical); ok {
+		local := strings.TrimPrefix(canonical, country.Code)
+		if country.Code == "+86" {
+			if hgValidCNLocal(local) {
+				return canonical, nil
+			}
+			return "", errors.New("请输入正确的 11 位手机号")
+		}
+		if len(local) < country.Min || len(local) > country.Max || len(digits) > 15 {
+			return "", fmt.Errorf("请输入正确的%s手机号", country.Name)
+		}
+		return canonical, nil
+	}
+	// 自定义其他国际区号（如 +1 / +44 / +61）：按 E.164 长度范围校验。
+	if len(digits) < 7 || len(digits) > 15 {
+		return "", errors.New("请输入正确的手机号")
+	}
+	return canonical, nil
+}
+
+// hgPassportWirePhone 构造发往 Passport 的 mobile 原文（随后再经 xor5）：
+// +86 保持紧凑；已知非 +86 地区按最大长度做空格分组（如 +8526123 4567、+81090 1234 5678）。
+func hgPassportWirePhone(canonical string) string {
+	if strings.HasPrefix(canonical, "+86") {
+		return canonical
+	}
+	country, ok := hgPhoneCountryByPrefix(canonical)
+	if !ok {
+		return canonical
+	}
+	local := strings.TrimPrefix(canonical, country.Code)
+	var widths []int
+	switch country.Max {
+	case 10:
+		widths = []int{3, 4, 3}
+	case 11:
+		widths = []int{3, 4, 4}
+	default:
+		width := 3
+		if country.Max%4 == 0 {
+			width = 4
+		}
+		for left := country.Max; left > 0; left -= width {
+			widths = append(widths, width)
+		}
+	}
+	var groups []string
+	for _, width := range widths {
+		if local == "" {
+			break
+		}
+		if width > len(local) {
+			width = len(local)
+		}
+		groups = append(groups, local[:width])
+		local = local[width:]
+	}
+	return country.Code + strings.Join(groups, " ")
 }
 
 func hgXor5(value string) string {
@@ -810,6 +933,88 @@ func hgXor5(value string) string {
 		fmt.Fprintf(&builder, "%02x", b^5)
 	}
 	return builder.String()
+}
+
+// hgInternationalGorgon 非 +86 登录请求使用的标准 RC4 Gorgon（对齐 hongguo-player v1.2.4 mode-4）。
+// 注意：同仓 hgOldGorgon / hongguoLVGorgon 使用不带交换的 KSA 变体，与标准 RC4 算法不同，不可合并。
+func hgInternationalGorgon(query string, body []byte, ts uint32, nonce uint16) string {
+	queryHash := md5.Sum([]byte(query))
+	var bodyHash [16]byte
+	if len(body) > 0 {
+		bodyHash = md5.Sum(body)
+	}
+	data := make([]byte, 20)
+	copy(data, queryHash[:4])
+	copy(data[4:], bodyHash[:4])
+	binary.LittleEndian.PutUint32(data[12:], 67503104)
+	binary.BigEndian.PutUint32(data[16:], ts)
+	key := [8]byte{0x4a, 0x40, 0x16, byte(nonce >> 8), 0x47, 0x6c, 1, byte(nonce)}
+	cipher, _ := rc4.NewCipher(key[:])
+	cipher.XORKeyStream(data, data)
+	for i := range data {
+		data[i] = bits.RotateLeft8(data[i], 4)
+		next := data[0]
+		if i < len(data)-1 {
+			next = data[i+1]
+		}
+		data[i] = ^(bits.Reverse8(data[i]^next) ^ 20)
+	}
+	header := []byte{0x84, 4, byte(nonce), byte(nonce >> 8), 0x40, 1}
+	return hex.EncodeToString(append(header, data...))
+}
+
+func hgSignInternationalPassport(pairs [][2]string, body []byte, nowMillis int64, random []byte) (string, map[string]string, error) {
+	values := url.Values{}
+	for _, pair := range pairs {
+		if pair[0] != "_rticket" {
+			values.Set(pair[0], pair[1])
+		}
+	}
+	ts := uint32(nowMillis / 1000)
+	var bodyForBranch []byte
+	if len(body) > 0 {
+		bodyForBranch = body
+	}
+	var raw string
+	var ticket string
+	found := false
+	// 对齐 hongguo-player v1.2.4 Session.send：签名前调谐 _rticket 落入 branch 2。
+	for i := int64(0); i < 256; i++ {
+		ticket = strconv.FormatInt(nowMillis+i, 10)
+		values.Set("_rticket", ticket)
+		raw = values.Encode()
+		if hgOldBranchOf(raw, bodyForBranch, ts) == 2 {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return "", nil, errors.New("请求签名失败，请重试")
+	}
+	entropy := random
+	if len(entropy) == 0 {
+		entropy = make([]byte, 14)
+		if _, err := io.ReadFull(rand.Reader, entropy); err != nil {
+			return "", nil, err
+		}
+	} else if len(entropy) < 14 {
+		return "", nil, errors.New("请求签名随机数不足")
+	}
+	trace := fmt.Sprintf("%08x10%x", uint32(nowMillis), entropy[6:14])
+	headers := map[string]string{
+		"X-Khronos":       strconv.FormatUint(uint64(ts), 10),
+		"X-SS-Req-Ticket": ticket,
+		"X-Argus":         base64.StdEncoding.EncodeToString(hgCurLE32(ts)),
+		"X-Ladon":         base64.StdEncoding.EncodeToString(hgCurBE32(ts)),
+		"X-Helios":        hgCurHelios(uint64(ts), "1588093228", "8662", binary.LittleEndian.Uint32(entropy[2:6])),
+		"X-Gorgon":        hgInternationalGorgon(raw, body, ts, binary.LittleEndian.Uint16(entropy[:2])),
+		"X-TT-Trace-Id":   "00-" + trace + "-" + trace[:16] + "-01",
+	}
+	if len(body) > 0 {
+		stub := md5.Sum(body)
+		headers["X-SS-STUB"] = strings.ToUpper(hex.EncodeToString(stub[:]))
+	}
+	return raw, headers, nil
 }
 
 func hgPhoneQueryPairs(device *hgAccountDevice) [][2]string {
@@ -826,7 +1031,14 @@ func hgPhoneQueryPairs(device *hgAccountDevice) [][2]string {
 
 func (downloader *Downloader) hgPassportPost(ctx context.Context, state *hgPhoneLoginState, apiPath string, form url.Values) (map[string]any, error) {
 	body := []byte(form.Encode())
-	query, headers, err := hgCurSignBranchNoTS(hgPhoneQueryPairs(state.device), time.Now().UnixMilli(), state.device.DeviceID, "7.3.5.32", body, nil, 0)
+	var query string
+	var headers map[string]string
+	var err error
+	if !strings.HasPrefix(state.phone, "+86") {
+		query, headers, err = hgSignInternationalPassport(hgPhoneQueryPairs(state.device), body, time.Now().UnixMilli(), nil)
+	} else {
+		query, headers, err = hgCurSignBranchNoTS(hgPhoneQueryPairs(state.device), time.Now().UnixMilli(), state.device.DeviceID, "7.3.5.32", body, nil, 0)
+	}
 	if err != nil {
 		return nil, errors.New("请求签名失败，请重试")
 	}
@@ -901,35 +1113,58 @@ func hgPassportFailure(payload map[string]any, fallback string) error {
 	if message == "" || strings.ContainsAny(message, "\r\n") || strings.Contains(message, "http") || len([]rune(message)) > 120 {
 		message = fallback
 	}
+	code := hgPassportErrorCode(payload)
+	if code != "" && code != "0" && !strings.Contains(message, code) {
+		message = fmt.Sprintf("%s（错误码 %s）", message, code)
+	}
 	return errors.New(hgAccountLongDigitPattern.ReplaceAllString(message, "***"))
 }
 
 func hgPhoneForm(phone string) url.Values {
 	return url.Values{
-		"mobile": {hgXor5(phone)}, "account_sdk_source": {"app"},
+		"mobile": {hgXor5(hgPassportWirePhone(phone))}, "account_sdk_source": {"app"},
 		"passport_support_flow": {"captcha,verify"}, "mix_mode": {"1"},
 	}
 }
 
-func (downloader *Downloader) hgPhoneSend(ctx context.Context, rawPhone string) (map[string]any, error) {
-	phone := hgNormalizeCNPhone(rawPhone)
-	if phone == "" {
-		return nil, errors.New("请输入正确的 11 位手机号")
-	}
+func (downloader *Downloader) hgEnsurePhoneState(ctx context.Context, phone string) (*hgPhoneLoginState, error) {
 	hgAccountState.Lock()
 	state := hgAccountState.phone
 	hgAccountState.Unlock()
-	if state == nil || state.phone != phone {
-		device, err := downloader.hgRegisterAccountDevice(ctx)
-		if err != nil {
-			return nil, err
-		}
-		state = &hgPhoneLoginState{
-			device:  device,
-			cookies: map[string]string{"install_id": device.IID},
-			phone:   phone,
-		}
+	if state != nil && state.phone == phone {
+		return state, nil
 	}
+	device, err := downloader.hgRegisterAccountDevice(ctx)
+	if err != nil {
+		return nil, err
+	}
+	fresh := &hgPhoneLoginState{
+		device:  device,
+		cookies: map[string]string{"install_id": device.IID},
+		phone:   phone,
+	}
+	hgAccountState.Lock()
+	if hgAccountState.phone != nil && hgAccountState.phone.phone == phone {
+		state = hgAccountState.phone
+	} else {
+		hgAccountState.phone = fresh
+		state = fresh
+	}
+	hgAccountState.Unlock()
+	return state, nil
+}
+
+func (downloader *Downloader) hgPhoneSend(ctx context.Context, rawPhone string) (map[string]any, error) {
+	phone, err := hgNormalizePhone(rawPhone)
+	if err != nil {
+		return nil, err
+	}
+	state, err := downloader.hgEnsurePhoneState(ctx, phone)
+	if err != nil {
+		return nil, err
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
 	form := hgPhoneForm(phone)
 	form.Set("auto_read", "0")
 	form.Set("unbind_exist", "34")
@@ -943,9 +1178,6 @@ func (downloader *Downloader) hgPhoneSend(ctx context.Context, rawPhone string) 
 	}
 	state.code = ""
 	state.mfa = nil
-	hgAccountState.Lock()
-	hgAccountState.phone = state
-	hgAccountState.Unlock()
 	return map[string]any{"sent": true}, nil
 }
 
@@ -999,29 +1231,44 @@ func hgAccountStatusMap(status hgAccountStatus, state string) map[string]any {
 	}
 }
 
-func (downloader *Downloader) hgPhoneSMSLogin(ctx context.Context, state *hgPhoneLoginState, ticket string) (map[string]any, error) {
+func (downloader *Downloader) hgPhoneSMSLogin(ctx context.Context, state *hgPhoneLoginState, ticket, codeKey string) (map[string]any, error) {
 	form := hgPhoneForm(state.phone)
 	form.Set("code", hgXor5(state.code))
 	if ticket != "" {
 		form.Set("passport_mfa_retry_tag", "1")
-		form.Set("sms_code_key", hgXor5(state.mfa.codeKey))
+		form.Set("sms_code_key", hgXor5(codeKey))
 		form.Set("verify_ticket", ticket)
 	}
 	return downloader.hgPassportPost(ctx, state, "/passport/mobile/sms_login/", form)
 }
 
-func (downloader *Downloader) hgPhoneLogin(ctx context.Context, code string) (map[string]any, error) {
-	hgAccountState.Lock()
-	state := hgAccountState.phone
-	hgAccountState.Unlock()
-	if state == nil || state.phone == "" {
-		return nil, errors.New("请先获取验证码")
-	}
+func (downloader *Downloader) hgPhoneLogin(ctx context.Context, rawPhone, code string) (map[string]any, error) {
 	if matched, _ := regexp.MatchString(`^[0-9]{4,8}$`, code); !matched {
 		return nil, errors.New("请输入短信里的验证码")
 	}
+	var state *hgPhoneLoginState
+	if strings.TrimSpace(rawPhone) != "" {
+		phone, err := hgNormalizePhone(rawPhone)
+		if err != nil {
+			return nil, err
+		}
+		state, err = downloader.hgEnsurePhoneState(ctx, phone)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		hgAccountState.Lock()
+		state = hgAccountState.phone
+		hgAccountState.Unlock()
+		if state == nil || state.phone == "" {
+			return nil, errors.New("请先获取验证码")
+		}
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
 	state.code = code
-	payload, err := downloader.hgPhoneSMSLogin(ctx, state, "")
+	state.mfa = nil
+	payload, err := downloader.hgPhoneSMSLogin(ctx, state, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -1049,7 +1296,12 @@ func (downloader *Downloader) hgPhoneVerify(ctx context.Context) (map[string]any
 		hgAccountState.verifying = false
 		hgAccountState.Unlock()
 	}()
-	if state == nil || state.mfa == nil {
+	if state == nil {
+		return nil, errors.New("验证已结束，请重新获取验证码")
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.mfa == nil {
 		return nil, errors.New("验证已结束，请重新获取验证码")
 	}
 	mfa := state.mfa
@@ -1089,7 +1341,7 @@ func (downloader *Downloader) hgPhoneVerify(ctx context.Context) (map[string]any
 	if ticket == "" {
 		return nil, errors.New("验证响应缺少登录票据")
 	}
-	loginPayload, err := downloader.hgPhoneSMSLogin(ctx, state, ticket)
+	loginPayload, err := downloader.hgPhoneSMSLogin(ctx, state, ticket, mfa.codeKey)
 	if err != nil {
 		return nil, err
 	}
@@ -1752,7 +2004,7 @@ func (downloader *Downloader) hongguoAccount(ctx context.Context, command string
 	case "phoneSend":
 		return downloader.hgPhoneSend(ctx, input.Phone)
 	case "phoneLogin":
-		return downloader.hgPhoneLogin(ctx, input.Code)
+		return downloader.hgPhoneLogin(ctx, input.Phone, input.Code)
 	case "phoneVerify":
 		return downloader.hgPhoneVerify(ctx)
 	case "phoneCancel":

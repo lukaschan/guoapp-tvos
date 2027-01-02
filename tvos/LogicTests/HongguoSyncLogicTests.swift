@@ -137,4 +137,37 @@ struct HongguoSyncLogicTests {
         online.episodes = 80
         #expect(online.caption == "已上线 · 共 80 集")
     }
+
+    @Test func phoneValidationSupportsMainlandJapanAndCustomCountries() {
+        // 默认 +86 严格 11 位 1[3-9] 开头。
+        #expect(HongguoPhoneLogic.validate(countryCode: "+86", rawLocal: "138 0013 8000") == .success("+8613800138000"))
+        #expect(HongguoPhoneLogic.validate(countryCode: "+86", rawLocal: "12800138000") == .failure(.invalidMainlandPhone))
+        #expect(HongguoPhoneLogic.validate(countryCode: "+86", rawLocal: "12345") == .failure(.invalidMainlandPhone))
+        // 日本 +81：支持 9–11 位并保留前导 0。
+        #expect(HongguoPhoneLogic.validate(countryCode: "+81", rawLocal: "09012345678") == .success("+8109012345678"))
+        #expect(HongguoPhoneLogic.validate(countryCode: "+81", rawLocal: "90-1234-5678") == .success("+819012345678"))
+        #expect(HongguoPhoneLogic.validate(countryCode: "+81", rawLocal: "12345678") == .failure(.invalidCountryPhone("日本")))
+        // 马来西亚 +60 / 香港 +852。
+        #expect(HongguoPhoneLogic.validate(countryCode: "+60", rawLocal: "0123456789") == .success("+600123456789"))
+        #expect(HongguoPhoneLogic.validate(countryCode: "+852", rawLocal: "61234567") == .success("+85261234567"))
+        // 自定义其他国际区号（如 +1）；拒绝超过 3 位或与预设区号前缀冲突的无效区号。
+        #expect(HongguoPhoneLogic.validate(countryCode: "1", rawLocal: "4155551234") == .success("+14155551234"))
+        #expect(HongguoPhoneLogic.validate(countryCode: "860", rawLocal: "12345678") == .failure(.invalidCountryCode))
+        #expect(HongguoPhoneLogic.validate(countryCode: "810", rawLocal: "12345678") == .failure(.invalidCountryCode))
+        #expect(HongguoPhoneLogic.validate(countryCode: "8", rawLocal: "12345678") == .failure(.invalidCountryCode))
+        #expect(HongguoPhoneLogic.validate(countryCode: "1234", rawLocal: "12345678") == .failure(.invalidCountryCode))
+        #expect(HongguoPhoneLogic.validate(countryCode: "", rawLocal: "4155551234") == .failure(.invalidCountryCode))
+    }
+
+    @Test func phoneCodeAndCaptchaHelpers() {
+        #expect(HongguoPhoneLogic.isValidCode("012345"))
+        #expect(HongguoPhoneLogic.isValidCode(" 1234 "))
+        #expect(!HongguoPhoneLogic.isValidCode("123"))
+        #expect(!HongguoPhoneLogic.isValidCode("12ab"))
+        #expect(HongguoPhoneLogic.isCaptchaError("滑动滑块进行验证（错误码 1105）"))
+        #expect(HongguoPhoneLogic.isCaptchaError("发送验证码需要人机验证（错误码 1108）"))
+        #expect(!HongguoPhoneLogic.isCaptchaError("第 1105 集加载失败"))
+        #expect(!HongguoPhoneLogic.isCaptchaError("验证码错误"))
+        #expect(HongguoPhoneLogic.displayNumber(countryCode: "+81", rawLocal: "090-1234-5678") == "+81 09012345678")
+    }
 }

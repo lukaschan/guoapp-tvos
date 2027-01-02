@@ -388,8 +388,8 @@ actor CoreClient {
         _ = try await hongguoAccount("phoneSend", input: ["phone": phone])
     }
 
-    func hongguoPhoneLogin(code: String) async throws -> HongguoLoginStep {
-        HongguoLoginStep(dict: try await hongguoAccount("phoneLogin", input: ["code": code]))
+    func hongguoPhoneLogin(phone: String, code: String) async throws -> HongguoLoginStep {
+        HongguoLoginStep(dict: try await hongguoAccount("phoneLogin", input: ["phone": phone, "code": code]))
     }
 
     func hongguoPhoneVerify() async throws -> HongguoLoginStep {
